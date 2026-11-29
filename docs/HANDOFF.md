@@ -2,7 +2,7 @@
 
 **Обновлено:** 2026-11-29
 **Обновил:** agent (OpenCode)
-**Ветка:** `main` (= `origin/main`); ветка `task/S2-02-filters-dedup` смержена
+**Ветка:** `main` (= `origin/main`); ветка `task/S2-03-candidate-card` смержена
 
 ## 1. Что это за проект
 
@@ -22,8 +22,9 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 | S1-07 — CI: линт и тесты | **done**, workflow добавлен, локально и на Python 3.11 проверен |
 | S2-01 — Клиент Twitch Helix | **done**, смержено и проверено |
 | S2-02 — Фильтры и дедупликация | **done**, смержено и проверено |
-| S2-03 и далее | не начаты |
-| Тесты / lint | 120 passed; Ruff без замечаний |
+| S2-03 — карточка кандидата в TG | **done**, смержено и проверено |
+| S2-04 и далее | не начаты |
+| Тесты / lint | 127 passed; Ruff без замечаний |
 
 Worker забирает только переданные ему статусы и обработчики; до появления реальных шагов конвейера он не запускается в приложении. Захват и увеличение `attempt_count` атомарны в `BEGIN IMMEDIATE`; TTL 15 минут очищается при старте и опросе очереди. Ошибки повторяются до `queue.max_attempts`, затем фиксируются как `failed` вместе с событием и одним уведомлением через интерфейс notifier.
 
@@ -57,6 +58,7 @@ S2-02 добавляет `parser/filters.py`: `FilterSettings`/`build_settings` 
 - Реальные parser/digest/TTL jobs пока не передаются приложению; проверены расписания и lifecycle scheduler.
 - Реальный запрос к Twitch с боевыми ключами, фактический rate limit и поведение при длительном 429 не проверялись (реальный запрос не запускался и не нужен для unit-тестов).
 - S2-02: реальные Helix `/games` и `/users` с боевыми ключами не запрашивались; поведение при опечатке в конфиге на живой установке (ошибка резолва в job) не проверялось.
+- S2-03: живая отправка фото-карточки и нажатия кнопок в Telegram не проверялись; поведение при устаревшем сообщении (нельзя убрать клавиатуру) покрыто только обработкой `AiogramError`, реальный ответ Bot API не наблюдался.
 - Реальное кеширование модели Whisper: volume `/models` и `HF_HOME=/models` настроены, но модель ещё не скачивалась (появится в S3-03).
 - Рендер `.ass` через `ass=` — до S3-06 нечего проверять.
 - Запуск под пользователем `app` на Linux-сервере с bind-mount: на Docker Desktop Windows права маскируются, на Ubuntu возможны проблемы с владельцем `./data`. Проверить при первом деплое на сервер.
@@ -64,10 +66,18 @@ S2-02 добавляет `parser/filters.py`: `FilterSettings`/`build_settings` 
 - CI-workflow проверен на GitHub: первый прогон `46062818232` — зелёный за 23 секунды (кэш pip и таймауты в норме). После обновления экшенов до Node.js 24 (`actions/checkout@v7`, `actions/setup-python@v7`) выполнен повторный прогон. Branch protection не настраивался: обязательность проверки в настройках репозитория не включена.
 - Docker-образ после S1-06 пересобирался: в контейнере пишется `logs/shorteditor.log` с extra-полями, запуск без env даёт exit 1.
 
+S2-03 добавляет `bot/cards.py`: `CandidateCard`, `format_card` (HTML-подпись с экранированием и ссылкой только http/https), `build_keyboard` (`clip:approve:<id>` / `clip:reject:<id>`), `parse_callback`, `send_candidate` (фото + `NEW → SENT_TO_ADMIN`). В `bot/handlers.py` добавлен callback-обработчик и `apply_decision`: решение принимается только из `sent_to_admin`, повтор идемпотентен, поздний клик не меняет статус; одобрение ставит только `approved`, скачивание остаётся worker'у. `app.py` передаёт общий `ClipRepository` в роутер. Проверки: 127 passed локально и в `python:3.11-slim`, Ruff чистый, импорты без сети.
+
 ## 4. Следующий шаг
 
-**S2-03 · Карточка кандидата в TG** (`docs/TASKS.md`).
-Открывать первым: карточку S2-03, затем `src/shorteditor/parser/filters.py` и `src/shorteditor/bot/handlers/` (кнопки модерации). Этап 1 закрыт: S1-01 → S1-02 → S1-03 → S1-04 → S1-05 → S1-08 → S1-06 → S1-07; этап 2: S2-01 и S2-02 готовы.
+**S2-04 · Редактирование фильтров из TG** (`docs/TASKS.md`).
+Открывать первым: карточку S2-04, затем `src/shorteditor/core/config.py` (`parser.*`, `reload_config`) и `src/shorteditor/bot/handlers.py`. Этап 1 закрыт: S1-01 → S1-02 → S1-03 → S1-04 → S1-05 → S1-08 → S1-06 → S1-07; этап 2: S2-01, S2-02 и S2-03 готовы.
+
+Проверки S2-03, фактически запущенные:
+- `python -m pytest -q` — 127 passed.
+- `python -m ruff check .` — без замечаний.
+- `python -c "import shorteditor.bot"` и `python -c "import shorteditor.bot.cards"` — успешно.
+- Не проверено: живая отправка фото и нажатия кнопок в Telegram, поведение устаревшего сообщения.
 
 ## 5. Публикация
 
@@ -78,8 +88,8 @@ S2-02 добавляет `parser/filters.py`: `FilterSettings`/`build_settings` 
 - Windows, рабочий каталог `C:\Users\Lenovo\Desktop\shortEditor`.
 - Python 3.15.2 (пакет требует ≥ 3.11; прод-образ и CI — 3.11).
 - Docker Desktop + Engine 29.9.3, Compose CLI v5.7.0.
-- pytest 9.2.0, 120 тестов; Ruff 0.11+.
-- Copilot CLI на этой машине: запускать с `--no-eager-powershell-resolution`; опция `--deny-tool="shell(git push)"` на Windows ломает запуск `pwsh` (`Отказано в доступе (os error 5)`) — push запрещать инструкцией в промпте, а не deny-rule.
+- pytest 9.2.0, 127 тестов; Ruff 0.11+.
+- Copilot CLI на этой машине: запускать с `--allow-all --no-ask-user --no-eager-powershell-resolution`; опции `--deny-tool` и `--usage-output-file` на Windows ломают запуск `pwsh` (`Отказано в доступе (os error 5)`) — push запрещать инструкцией в промпте, а не deny-rule.
 
 ## 7. Как проверить, что проект «жив»
 
@@ -92,7 +102,7 @@ docker run --rm shorteditor:dev sh -c "ffmpeg -version | head -1; fc-match 'Mont
 docker run --rm shorteditor:dev; echo "exit=$?"
 ```
 
-Ожидаемо: 120 passed, Ruff чистый, конфиг валиден, ffmpeg 5.1.x, `Montserrat-ExtraBold.ttf`, последняя команда — `Startup error: required environment variables ...` и `exit=1`.
+Ожидаемо: 127 passed, Ruff чистый, конфиг валиден, ffmpeg 5.1.x, `Montserrat-ExtraBold.ttf`, последняя команда — `Startup error: required environment variables ...` и `exit=1`.
 
 ---
 
