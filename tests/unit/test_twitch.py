@@ -11,11 +11,15 @@ import pytest
 from shorteditor.core.config import ParserConfig
 from shorteditor.parser.twitch import (
     CLIPS_URL,
+    GAMES_URL,
     TOKEN_URL,
+    USERS_URL,
     TwitchAPIError,
+    TwitchGame,
     TwitchHelixClient,
     TwitchPaginationError,
     TwitchRequestError,
+    TwitchUser,
 )
 
 
@@ -284,6 +288,87 @@ async def test_clip_fields_are_mapped_and_created_at_is_timezone_aware() -> None
     assert result.duration == 42.5
     assert result.thumbnail_url == "https://example.test/thumbnail.jpg"
     assert result.language == "en"
+
+
+@pytest.mark.asyncio
+async def test_get_games_and_users_map_casefolded_names() -> None:
+    session = FakeSession(
+        [
+            token_response(),
+            FakeResponse(200, {"data": [{"id": "game-1", "name": "Dota 2"}]}),
+            FakeResponse(
+                200,
+                {
+                    "data": [
+                        {"id": "user-1", "login": "someuser", "display_name": "SomeUser"}
+                    ]
+                },
+            ),
+        ]
+    )
+    client = make_client(session)
+
+    games = await client.get_games(["dota 2"])
+    users = await client.get_users(["SOMEUSER"])
+
+    assert games == {"dota 2": TwitchGame(id="game-1", name="Dota 2")}
+    assert users == {
+        "someuser": TwitchUser(id="user-1", login="someuser", display_name="SomeUser")
+    }
+    assert [call[1] for call in session.calls if call[0] == "GET"] == [GAMES_URL, USERS_URL]
+
+
+@pytest.mark.asyncio
+async def test_get_games_and_users_chunk_names_by_one_hundred() -> None:
+    names = [f"game-{index}" for index in range(101)]
+    logins = [f"user-{index}" for index in range(101)]
+    session = FakeSession(
+        [
+            token_response(),
+            FakeResponse(200, {"data": []}),
+            FakeResponse(200, {"data": []}),
+            FakeResponse(200, {"data": []}),
+            FakeResponse(200, {"data": []}),
+        ]
+    )
+    client = make_client(session)
+
+    assert await client.get_games(names) == {}
+    assert await client.get_users(logins) == {}
+
+    requests = [call for call in session.calls if call[0] == "GET"]
+    assert [url for _, url, _ in requests] == [GAMES_URL, GAMES_URL, USERS_URL, USERS_URL]
+    assert [len(kwargs["params"]) for _, _, kwargs in requests] == [100, 1, 100, 1]
+
+
+@pytest.mark.asyncio
+async def test_empty_game_and_user_names_do_not_make_requests() -> None:
+    session = FakeSession([])
+    client = make_client(session)
+
+    assert await client.get_games([]) == {}
+    assert await client.get_users([]) == {}
+    assert session.calls == []
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_game_request_refreshes_token_and_retries_new_url() -> None:
+    session = FakeSession(
+        [
+            token_response("old"),
+            FakeResponse(401, {"message": "expired"}),
+            token_response("new"),
+            FakeResponse(200, {"data": [{"id": "game-1", "name": "Dota 2"}]}),
+        ]
+    )
+
+    result = await make_client(session).get_games(["Dota 2"])
+
+    assert result["dota 2"].id == "game-1"
+    assert [url for _, url, _ in session.calls] == [TOKEN_URL, GAMES_URL, TOKEN_URL, GAMES_URL]
+    assert [
+        (kwargs.get("headers") or {}).get("Authorization") for _, _, kwargs in session.calls
+    ] == [None, "Bearer old", None, "Bearer new"]
 
 
 @pytest.mark.asyncio

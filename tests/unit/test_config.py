@@ -84,6 +84,39 @@ def test_invalid_config_is_rejected(tmp_path: Path) -> None:
         load_config(path)
 
 
+def test_parser_duration_and_view_boundaries_are_valid() -> None:
+    config = AppConfig.model_validate(
+        {
+            "parser": {
+                "min_duration_seconds": 1,
+                "max_duration_seconds": 1,
+                "min_views": 0,
+            }
+        }
+    )
+
+    assert config.parser.min_duration_seconds == 1
+    assert config.parser.max_duration_seconds == 1
+    assert config.parser.min_views == 0
+
+
+@pytest.mark.parametrize(
+    "parser",
+    [
+        {"max_duration_seconds": 0},
+        {"max_duration_seconds": 61},
+        {"min_duration_seconds": 0},
+        {"min_duration_seconds": 6, "max_duration_seconds": 5},
+        {"min_views": -1},
+    ],
+)
+def test_parser_duration_and_view_values_outside_allowed_range_are_rejected(
+    parser: dict[str, int],
+) -> None:
+    with pytest.raises(ValidationError):
+        AppConfig.model_validate({"parser": parser})
+
+
 def test_config_reload_applies_parser_changes(tmp_path: Path) -> None:
     path = tmp_path / "config.yaml"
     path.write_text("parser:\n  min_views: 100\n", encoding="utf-8")

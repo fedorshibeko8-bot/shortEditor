@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -15,6 +15,8 @@ from shorteditor.core.config import ParserConfig
 
 TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 CLIPS_URL = "https://api.twitch.tv/helix/clips"
+GAMES_URL = "https://api.twitch.tv/helix/games"
+USERS_URL = "https://api.twitch.tv/helix/users"
 TOKEN_REFRESH_MARGIN_SECONDS = 60
 
 
@@ -39,6 +41,19 @@ class TwitchResponseError(TwitchClientError):
 
 class TwitchPaginationError(TwitchClientError):
     """Pagination returned a repeated cursor."""
+
+
+@dataclass(frozen=True, slots=True)
+class TwitchGame:
+    id: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class TwitchUser:
+    id: str
+    login: str
+    display_name: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +169,7 @@ class TwitchHelixClient:
         }
         params.update({key: value for key, value in optional_params.items() if value is not None})
 
-        payload = await self._authorized_get(params)
+        payload = await self._authorized_get(CLIPS_URL, params)
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
             raise TwitchResponseError("Twitch clips response must contain a data list")
         pagination = payload.get("pagination", {})
@@ -169,6 +184,36 @@ class TwitchHelixClient:
         except (KeyError, TypeError, ValueError) as exc:
             raise TwitchResponseError(f"Invalid Twitch clip response: {exc}") from exc
         return TwitchClipPage(clips=clips, after=cursor)
+
+    async def get_games(self, names: Sequence[str]) -> dict[str, TwitchGame]:
+        games: dict[str, TwitchGame] = {}
+        for start in range(0, len(names), 100):
+            params = [("name", name) for name in names[start : start + 100]]
+            payload = await self._authorized_get(GAMES_URL, params)
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise TwitchResponseError("Twitch games response must contain a data list")
+            try:
+                for item in payload["data"]:
+                    game = _parse_game(item)
+                    games[game.name.casefold()] = game
+            except (KeyError, TypeError, ValueError) as exc:
+                raise TwitchResponseError(f"Invalid Twitch game response: {exc}") from exc
+        return games
+
+    async def get_users(self, logins: Sequence[str]) -> dict[str, TwitchUser]:
+        users: dict[str, TwitchUser] = {}
+        for start in range(0, len(logins), 100):
+            params = [("login", login) for login in logins[start : start + 100]]
+            payload = await self._authorized_get(USERS_URL, params)
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise TwitchResponseError("Twitch users response must contain a data list")
+            try:
+                for item in payload["data"]:
+                    user = _parse_user(item)
+                    users[user.login.casefold()] = user
+            except (KeyError, TypeError, ValueError) as exc:
+                raise TwitchResponseError(f"Invalid Twitch user response: {exc}") from exc
+        return users
 
     async def iter_clips(
         self,
@@ -210,12 +255,16 @@ class TwitchHelixClient:
             seen_cursors.add(page.after)
             cursor = page.after
 
-    async def _authorized_get(self, params: Mapping[str, str | int]) -> Any:
+    async def _authorized_get(
+        self,
+        url: str,
+        params: Mapping[str, str | int] | Sequence[tuple[str, str | int]],
+    ) -> Any:
         for auth_attempt in range(2):
             token = await self._get_access_token()
             result = await self._request_with_retries(
                 "GET",
-                CLIPS_URL,
+                url,
                 params=params,
                 headers={"Client-Id": self.client_id, "Authorization": f"Bearer {token}"},
             )
@@ -270,7 +319,7 @@ class TwitchHelixClient:
         method: str,
         url: str,
         *,
-        params: Mapping[str, str | int] | None = None,
+        params: Mapping[str, str | int] | Sequence[tuple[str, str | int]] | None = None,
         data: Mapping[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> _HTTPResult:
@@ -352,6 +401,33 @@ def _parse_clip(raw: Any) -> TwitchClip:
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"invalid clip fields: {exc}") from exc
+
+
+def _parse_game(raw: Any) -> TwitchGame:
+    if not isinstance(raw, dict):
+        raise TypeError("game must be an object")
+    try:
+        game_id = raw["id"]
+        name = raw["name"]
+        if not isinstance(game_id, str) or not isinstance(name, str):
+            raise TypeError("game id and name must be strings")
+        return TwitchGame(id=game_id, name=name)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"invalid game fields: {exc}") from exc
+
+
+def _parse_user(raw: Any) -> TwitchUser:
+    if not isinstance(raw, dict):
+        raise TypeError("user must be an object")
+    try:
+        user_id = raw["id"]
+        login = raw["login"]
+        display_name = raw["display_name"]
+        if not all(isinstance(value, str) for value in (user_id, login, display_name)):
+            raise TypeError("user id, login, and display_name must be strings")
+        return TwitchUser(id=user_id, login=login, display_name=display_name)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"invalid user fields: {exc}") from exc
 
 
 async def _response_body(response: Any) -> Any:

@@ -5,7 +5,7 @@ from threading import RLock
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,9 +32,9 @@ class ParserConfig(BaseModel):
     http_max_attempts: int = Field(default=3, ge=1, le=5)
     poll_interval_minutes: int = 15
     lookback_hours: int = 24
-    max_duration_seconds: int = 60
-    min_duration_seconds: int = 5
-    min_views: int = 100
+    max_duration_seconds: int = Field(default=60, ge=1, le=60)
+    min_duration_seconds: int = Field(default=5, ge=1)
+    min_views: int = Field(default=100, ge=0)
     max_views: int | None = None
     categories: list[str] = Field(default_factory=list)
     channels_whitelist: list[str] = Field(default_factory=list)
@@ -43,6 +43,12 @@ class ParserConfig(BaseModel):
     max_candidates_per_poll: int = 20
     candidate_ttl_hours: int = Field(default=24, ge=1, le=168)
     candidate_ttl_scan_minutes: int = Field(default=10, ge=1)
+
+    @model_validator(mode="after")
+    def validate_duration_range(self) -> ParserConfig:
+        if self.min_duration_seconds > self.max_duration_seconds:
+            raise ValueError("min_duration_seconds must be <= max_duration_seconds")
+        return self
 
 
 class QueueConfig(BaseModel):

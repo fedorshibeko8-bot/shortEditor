@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +22,7 @@ class ClipRepository:
     def __init__(self, database_path: str | Path) -> None:
         self.database_path = str(database_path)
 
-    async def create_clip(self, clip_id: str, **fields: Any) -> None:
+    async def create_clip(self, clip_id: str, **fields: Any) -> bool:
         allowed = {
             "title",
             "channel_login",
@@ -40,11 +42,25 @@ class ClipRepository:
         placeholders = ", ".join("?" for _ in columns)
         values = [clip_id, ClipStatus.NEW.value, *(fields[key] for key in fields)]
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute(
+            cursor = await db.execute(
                 f"INSERT OR IGNORE INTO clips ({', '.join(columns)}) VALUES ({placeholders})",
                 values,
             )
             await db.commit()
+            return cursor.rowcount > 0
+
+    async def existing_clip_ids(self, clip_ids: Iterable[str]) -> set[str]:
+        existing: set[str] = set()
+        ids = iter(clip_ids)
+        async with aiosqlite.connect(self.database_path) as db:
+            while chunk := list(islice(ids, 500)):
+                placeholders = ", ".join("?" for _ in chunk)
+                cursor = await db.execute(
+                    f"SELECT clip_id FROM clips WHERE clip_id IN ({placeholders})",
+                    chunk,
+                )
+                existing.update(row[0] for row in await cursor.fetchall())
+        return existing
 
     async def get_status(self, clip_id: str) -> ClipStatus | None:
         async with aiosqlite.connect(self.database_path) as db:
