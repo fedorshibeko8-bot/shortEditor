@@ -85,6 +85,35 @@ async def test_repository_updates_status_and_sent_admin_timestamp(tmp_path: Path
 
 
 @pytest.mark.asyncio
+async def test_create_clip_reports_insert_and_duplicate_results(tmp_path: Path) -> None:
+    db_path = tmp_path / "shorteditor.db"
+    await initialize_database(db_path)
+    repository = ClipRepository(db_path)
+
+    assert await repository.create_clip("clip-1", title="First")
+    assert not await repository.create_clip("clip-1", title="Duplicate")
+
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute("SELECT COUNT(*) FROM clips WHERE clip_id = 'clip-1'")
+        assert await cursor.fetchone() == (1,)
+
+
+@pytest.mark.asyncio
+async def test_existing_clip_ids_chunks_input_and_handles_empty_iterable(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "shorteditor.db"
+    await initialize_database(db_path)
+    repository = ClipRepository(db_path)
+    await repository.create_clip("candidate-5")
+    await repository.create_clip("candidate-1000")
+
+    all_ids = (f"candidate-{index}" for index in range(1001))
+    assert await repository.existing_clip_ids(all_ids) == {"candidate-5", "candidate-1000"}
+    assert await repository.existing_clip_ids(iter(())) == set()
+
+
+@pytest.mark.asyncio
 async def test_repository_does_not_double_process_claim(tmp_path: Path) -> None:
     db_path = tmp_path / "shorteditor.db"
     await initialize_database(db_path)

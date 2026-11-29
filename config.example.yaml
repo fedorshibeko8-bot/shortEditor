@@ -11,7 +11,7 @@ parser:
   min_duration_seconds: 5
   min_views: 100
   max_views: null            # null = без верхней границы
-  categories: []             # slug игр Twitch, напр. ["dota2", "just-chatting"]
+  categories: []             # названия категорий Twitch, напр. ["Dota 2", "Just Chatting"]
   channels_whitelist: []     # логины каналов-источников
   channels_blacklist: []
   title_keywords: []         # опционально; пусто = не фильтровать
