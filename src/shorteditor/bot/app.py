@@ -101,12 +101,15 @@ class BotApplication:
             backups=config.logging.backups,
         )
         await initialize_database(self.database_path)
+        repository = ClipRepository(self.database_path)
 
         self.bot = Bot(settings.telegram_bot_token)
         self.dispatcher = Dispatcher()
         self.dispatcher.message.middleware(AdminOnlyMiddleware(settings.telegram_admin_id))
         self.dispatcher.callback_query.middleware(AdminOnlyMiddleware(settings.telegram_admin_id))
-        self.dispatcher.include_router(create_handlers(self.database_path, self.started_at))
+        self.dispatcher.include_router(
+            create_handlers(self.database_path, self.started_at, repository)
+        )
         await self.bot.set_my_commands(
             [
                 BotCommand(command="start", description="Запустить бота"),

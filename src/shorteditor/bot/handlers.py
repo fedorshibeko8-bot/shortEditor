@@ -1,15 +1,60 @@
 from __future__ import annotations
 
+import logging
 import time
+from enum import Enum
 from pathlib import Path
 
 import aiosqlite
-from aiogram import Router
+from aiogram import F, Router
+from aiogram.exceptions import AiogramError
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 
 from shorteditor import __version__
-from shorteditor.core.statuses import ClipStatus
+from shorteditor.bot.cards import Decision, parse_callback
+from shorteditor.core.statuses import ClipStatus, InvalidStatusTransitionError
+from shorteditor.storage.repository import ClipRepository
+
+logger = logging.getLogger(__name__)
+
+
+class DecisionOutcome(str, Enum):
+    APPLIED = "applied"
+    ALREADY_PROCESSED = "already_processed"
+    NOT_FOUND = "not_found"
+    INVALID_TRANSITION = "invalid_transition"
+
+
+async def apply_decision(
+    repository: ClipRepository,
+    clip_id: str,
+    decision: Decision,
+) -> DecisionOutcome:
+    """Apply a moderation decision only while the card is awaiting review.
+
+    A decision is accepted only from ``sent_to_admin``; a repeated click on the
+    same decision is idempotent, while any other status means the card is stale.
+    """
+    target = (
+        ClipStatus.APPROVED
+        if decision is Decision.APPROVE
+        else ClipStatus.REJECTED
+    )
+    status = await repository.get_status(clip_id)
+    if status is None:
+        return DecisionOutcome.NOT_FOUND
+    if status == target:
+        return DecisionOutcome.ALREADY_PROCESSED
+    if status is not ClipStatus.SENT_TO_ADMIN:
+        return DecisionOutcome.INVALID_TRANSITION
+    try:
+        changed = await repository.transition(clip_id, target)
+    except InvalidStatusTransitionError:
+        return DecisionOutcome.INVALID_TRANSITION
+    if not changed:
+        return DecisionOutcome.NOT_FOUND
+    return DecisionOutcome.APPLIED
 
 
 async def count_statuses(db: aiosqlite.Connection) -> dict[str, int]:
@@ -20,8 +65,13 @@ async def count_statuses(db: aiosqlite.Connection) -> dict[str, int]:
     return counts
 
 
-def create_handlers(database_path: str | Path, started_at: float) -> Router:
+def create_handlers(
+    database_path: str | Path,
+    started_at: float,
+    repository: ClipRepository | None = None,
+) -> Router:
     router = Router(name="bot")
+    clip_repository = repository or ClipRepository(database_path)
 
     @router.message(Command("start"))
     async def start_handler(message: Message) -> None:
@@ -42,5 +92,57 @@ def create_handlers(database_path: str | Path, started_at: float) -> Router:
         ]
         lines.extend(f"- {status}: {count}" for status, count in counts.items())
         await message.answer("\n".join(lines))
+
+    @router.callback_query(F.data.startswith("clip:"))
+    async def moderation_handler(query: CallbackQuery) -> None:
+        parsed = parse_callback(query.data or "")
+        if parsed is None:
+            await query.answer("Неизвестное действие", show_alert=True)
+            return
+
+        decision, clip_id = parsed
+        logger.info(
+            "clip_moderation_decision",
+            extra={
+                "event": "clip_moderation_decision",
+                "stage": "moderation",
+                "clip_id": clip_id,
+                "action": decision.value,
+            },
+        )
+        outcome = await apply_decision(clip_repository, clip_id, decision)
+        if outcome in {
+            DecisionOutcome.APPLIED,
+            DecisionOutcome.ALREADY_PROCESSED,
+        }:
+            if isinstance(query.message, Message):
+                try:
+                    await query.message.edit_reply_markup(reply_markup=None)
+                except AiogramError:
+                    logger.exception(
+                        "clip_moderation_keyboard_removal_failed",
+                        extra={
+                            "event": "clip_moderation_keyboard_removal_failed",
+                            "stage": "moderation",
+                            "clip_id": clip_id,
+                            "action": decision.value,
+                        },
+                    )
+            text = (
+                "Уже обработано"
+                if outcome is DecisionOutcome.ALREADY_PROCESSED
+                else "Одобрено"
+                if decision is Decision.APPROVE
+                else "Отклонено"
+            )
+            await query.answer(text)
+            return
+
+        text = (
+            "Клип не найден"
+            if outcome is DecisionOutcome.NOT_FOUND
+            else "Клип уже обработан"
+        )
+        await query.answer(text, show_alert=True)
 
     return router
