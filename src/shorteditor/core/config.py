@@ -74,6 +74,14 @@ class DownloadConfig(BaseModel):
     ffprobe_timeout_seconds: float = Field(default=30, ge=1)
 
 
+class AudioConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    directory: str = "data/audio"
+    ffmpeg_binary: str = "ffmpeg"
+    timeout_seconds: float = Field(default=120, ge=5)
+
+
 class LlmNormalizeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -190,6 +198,7 @@ class AppConfig(BaseModel):
     parser: ParserConfig = Field(default_factory=ParserConfig)
     queue: QueueConfig = Field(default_factory=QueueConfig)
     download: DownloadConfig = Field(default_factory=DownloadConfig)
+    audio: AudioConfig = Field(default_factory=AudioConfig)
     transcribe: TranscribeConfig = Field(default_factory=TranscribeConfig)
     subtitles: SubtitlesConfig = Field(default_factory=SubtitlesConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)

@@ -16,13 +16,22 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 | CR-001, S0-04, S1-01…S1-08 | **done** |
 | Этап 2 «Парсер» (S2-01…S2-05) | **done**, этап закрыт |
 | S3-01 — Скачивание клипа | **done**, PR [#3](https://github.com/fedorshibeko8-bot/shortEditor/pull/3) смержен в `main` (`b1fb860`) |
-| Этап 3 «Конвейер» | начат: 1 из 10 задач |
-| S3-02 и далее | не начаты |
-| Тесты / lint | **192 passed** локально (Python 3.12.10) и **192 passed в `python:3.11-slim`**, Ruff без замечаний |
+| S3-02 — Извлечение аудио | **done**, ветка `task/S3-02-audio` (PR ещё не открыт) |
+| Этап 3 «Конвейер» | начат: 2 из 10 задач |
+| S3-03 и далее | не начаты |
+| Тесты / lint | **203 passed** локально (Python 3.12.10), Ruff без замечаний; в `python:3.11-slim` 202 passed + 1 skipped (нет ffmpeg); в образе `shorteditor:dev` — все 203 |
 | CI на PR #3 | **зелёный** (`Ruff and pytest (Python 3.11)`, 25 s) |
 | Docker-образ | **собран и проверен** (2026-11-30): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass`/libass, `Montserrat ExtraBold`, `import shorteditor.pipeline.download` |
 
-## 3. Что добавлено в S3-01
+## 3. Что добавлено в S3-01 и S3-02
+
+- `src/shorteditor/pipeline/audio.py` (S3-02):
+  - `FfmpegAudioExtractor` — `ffmpeg -hide_banner -loglevel error -nostdin -y -i <mp4> -vn -ac 1 -ar 16000 -c:a pcm_s16le <wav>`;
+  - `audio_path(directory, clip_id)` — детерминированный `data/audio/<clip_id>/audio.wav`;
+  - после запуска проверяется RIFF/WAVE-заголовок, 1 канал и 16 кГц; при любой ошибке файл удаляется;
+  - шаг **пока библиотечный**: статус `transcribing` общий для извлечения аудио и ASR, поэтому в worker он подключается вместе с S3-03.
+- `src/shorteditor/core/config.py` — секция `audio`: `directory`, `ffmpeg_binary`, `timeout_seconds` (120); добавлена в `config.example.yaml`.
+- `tests/unit/test_audio.py` — 11 тестов, включая интеграционный с настоящим ffmpeg (пропускается, если бинарника нет).
 
 - `src/shorteditor/pipeline/download.py`:
   - `ClipFetcher` / `VideoProbe` — Protocol-интерфейсы, чтобы подменять внешние бинарники заглушками;
@@ -41,15 +50,16 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 
 - Реальные `yt-dlp` (2026.11.23) и `ffprobe` (ffmpeg 9.0.2) проверены вручную: публичный MP4 скачан через `YtDlpFetcher` (2,8 МБ, 5,76 с) и принят `FfprobeProbe`, а заведомо битый файл отвергнут самим ffprobe. Живой клип именно с Twitch не скачивался — проверена общая цепочка, не экстрактор Twitch.
 - Docker-образ собран и проверен 2026-11-30 (`shorteditor:dev`): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass` (libass), `fc-match "Montserrat ExtraBold"` резолвится в `Montserrat-ExtraBold.ttf`, `import shorteditor.pipeline.download` проходит, запуск без env — `exit 1` с перечнем переменных.
-- Тесты в контейнере: `python:3.11-slim` → `ruff check .` чистый и `192 passed` (прогон из `git archive`, см. примечание в §6).
+- Тесты в контейнере: `python:3.11-slim` → Ruff чистый, `202 passed + 1 skipped` (интеграционный тест ffmpeg пропущен — в slim-образе нет ffmpeg); в образе `shorteditor:dev` (`--user root`, доустановка `.[test,dev]`) — Ruff чистый и все **203 passed**.
+- Извлечение аудио проверено только на синтетическом сэмпле (1 с синуса); живой клип Twitch не обрабатывался.
 - Живой клип именно с Twitch не скачивался; проверена общая цепочка yt-dlp → ffprobe, а не экстрактор Twitch.
 - Живой Telegram (polling, карточки, кнопки), как и раньше, не проверялся.
-- Сквозной конвейер не работает: после `transcribing` клип останавливается — шага S3-02 ещё нет, worker обрабатывает только `approved`/`downloading`.
+- Сквозной конвейер не работает: worker обрабатывает только `approved`/`downloading`; после `downloading` клип переходит в `transcribing` и останавливается — шага ASR (S3-03) ещё нет, аудио-шаг в worker не подключён.
 - `data/downloads/` не чистится после успешного рендера/публикации — очистка появится вместе с публикацией (S4-02), до этого каталог растёт.
 
 ## 5. Следующий шаг
 
-**S3-02 · Извлечение аудио** (`src/shorteditor/pipeline/audio.py`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-02 и история), затем `docs/SPEC.md` §3.3 и `docs/ARCHITECTURE.md`. Вход — `data/downloads/<clip_id>/source.mp4` и статус `transcribing`; выход — WAV 16 kHz mono в `data/audio/`, дальше статус должен вести к ASR (S3-03).
+**S3-03 · Транскрипция** (`src/shorteditor/pipeline/transcribe.py`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-03 и история), затем `docs/SPEC.md` §3.4 (включая триггер fallback `medium → large-v3`) и `docs/ARCHITECTURE.md`. Решения, которые нужно принять в этой задаче: кто вызывает `extract_audio` из S3-02 (скорее всего шаг `transcribing` = audio + ASR с одним переходом в `rendering`), где хранится транскрипт (`clips.transcript_json`) и как тестировать провайдера без скачивания модели.
 
 ## 6. Окружение этой сессии
 
