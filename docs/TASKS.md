@@ -4,7 +4,7 @@
 Правила ведения — в `AGENTS.md` §3–§5. Здесь только статусы и факты; обсуждения — в `docs/DECISIONS.md`.
 
 **Легенда статусов:** `todo` · `in_progress` · `blocked` · `review` · `done`
-**Последнее обновление:** 2026-11-30 · S2-04 (редактирование фильтров из TG) готова; следующая задача S2-05.
+**Последнее обновление:** 2026-11-30 · S2-05 (TTL карточек модерации) готова; этап 2 закрыт, следующая задача S3-01.
 
 ---
 
@@ -14,11 +14,11 @@
 |---|---:|---:|---:|---:|---:|
 | 0. Каркас репозитория | 4 | 4 | 0 | 0 | 0 |
 | 1. Каркас приложения | 8 | 8 | 0 | 0 | 0 |
-| 2. Парсер | 5 | 4 | 0 | 0 | 1 |
+| 2. Парсер | 5 | 5 | 0 | 0 | 0 |
 | 3. Конвейер | 10 | 0 | 0 | 0 | 10 |
 | 4. Публикация | 4 | 0 | 0 | 0 | 4 |
 | 5. Доработки | 4 | 0 | 0 | 0 | 4 |
-| **Итого** | **35** | **16** | **0** | **0** | **19** |
+| **Итого** | **35** | **17** | **0** | **0** | **18** |
 
 ---
 
@@ -208,15 +208,15 @@
   - [x] полные проверки пройдены: 164 pytest passed локально и в `python:3.11-slim`, Ruff чистый, импорты успешны
 
 ### S2-05 · TTL карточек модерации №1
-- status: todo
-- owner: —
+- status: done
+- owner: agent (OpenCode), 2026-11-30
 - depends on: S2-03, S1-02, S1-08
-- area: `src/shorteditor/bot/handlers/`, `src/shorteditor/parser/`
+- area: `src/shorteditor/bot/`, `src/shorteditor/storage/`
 - acceptance:
-  - [ ] в `clips` есть `sent_to_admin_at`; TTL из `parser.candidate_ttl_hours`
-  - [ ] по истечении: статус `rejected`, причина `expired`, карточка редактируется без кнопок
-  - [ ] поздний клик по старой карточке не меняет статус (idempotent callback)
-  - [ ] просроченные не попадают в сводку как ручные отказы
+  - [x] в `clips` есть `sent_to_admin_at`; TTL из `parser.candidate_ttl_hours`
+  - [x] по истечении: статус `rejected`, причина `expired`, карточка редактируется без кнопок
+  - [x] поздний клик по старой карточке не меняет статус (idempotent callback)
+  - [x] просроченные не попадают в сводку как ручные отказы
 
 ---
 
@@ -453,4 +453,5 @@
 2026-11-29 · S2-04 · Copilot CLI · реализованы overlay-конфиг с атомарным обновлением, чистый парсер команд Telegram `/filters`, интеграция в хендлеры и приложение, unit-тесты и ADR D-027 · непроверено: обязательные pytest/Ruff/imports, Git status/diff, ветка `task/S2-04-filters-ui` и два коммита; каждая shell-команда после четырёх попыток завершилась `os error 5`, acceptance не подтверждён · следующий шаг: восстановить shell, проверить status/diff, создать/переключить ветку, выполнить проверки, завершить журналы и два коммита; затем S2-05
 2026-11-29 · verify/S2-03 · agent (OpenCode) · найдена вторая причина OS error 5: `--usage-output-file` (как и `--deny-tool`) ломает запуск `pwsh`; Copilot теперь запускается с `--allow-all --no-ask-user --no-eager-powershell-resolution` без этих флагов; при ревью `apply_decision` ограничен статусом `sent_to_admin` (поздний клик по карточке не отменяет уже принятое решение), удалён ошибочный дубликат ADR D-021 · проверено: 127 pytest passed локально и в `python:3.11-slim`, Ruff без замечаний, импорты `shorteditor.bot` и `shorteditor.bot.cards` · не проверено: живая отправка фото и нажатия кнопок в Telegram, поведение устаревшего сообщения · следующий шаг: S2-04 (редактирование фильтров из TG)
 2026-11-30 · verify/S2-04 · agent (OpenCode) · проверены overlay-конфиг и команда `/filters`: значения применяются в памяти через `ConfigManager.update_parser`, overlay пишется атомарно в `data/parser_overrides.yaml`, невалидный ввод не меняет файл · проверено: 164 pytest passed локально и в `python:3.11-slim`, Ruff без замечаний, импорты `shorteditor.bot` и `shorteditor.bot.filters` · не проверено: живая команда `/filters` в Telegram и сохранение overlay после рестарта контейнера · следующий шаг: S2-05 (TTL карточек модерации №1)
+2026-11-30 · S2-05 · agent (OpenCode) · Copilot CLI недоступен: запуск завершается `Access denied by policy settings`; задача сделана вручную. Добавлены миграция v3 (`card_chat_id`, `card_message_id`, `card_caption`), `mark_sent_to_admin`, `expire_candidates`, модуль `bot/expiry.py` с редактированием карточек без кнопок и пометкой «Просрочено», job `candidate_ttl_scan` в планировщике, раздельный подсчёт `rejected` и `expired` в `/status`; тесты на миграцию, истечение, ошибки Telegram, поздний клик · проверено: 174 pytest passed локально и в `python:3.11-slim`, Ruff без замечаний, импорты `shorteditor.bot.app`, `shorteditor.bot.expiry`, `shorteditor.storage.repository` · не проверено: живое редактирование карточек в Telegram, поведение при превышении лимита длины caption, фактический интервал скана в контейнере · следующий шаг: S3-01 (скачивание клипа)
 ```
