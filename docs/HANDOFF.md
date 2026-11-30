@@ -2,7 +2,7 @@
 
 **Обновлено:** 2026-11-30
 **Обновил:** agent (OpenCode)
-**Ветка:** `task/S3-05-ass-generator` (от `main`); PR ещё не открыт
+**Ветка:** `task/S3-06-render` (от `main`); PR ещё не открыт
 
 ## 1. Что это за проект
 
@@ -19,14 +19,25 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 | S3-02 — Извлечение аудио | **done**, смержено в `main` (PR [#4](https://github.com/fedorshibeko8-bot/shortEditor/pull/4)) |
 | S3-03 — Транскрипция | **done**, смержено в `main` (merge `6d789a6`), CI зелёный |
 | S3-04 — Постобработка текста | **done**, смержено в `main` (merge `2733b42`), CI зелёный |
-| S3-05 — Генератор `.ass` | **done**, ветка `task/S3-05-ass-generator` (PR ещё не открыт) |
-| Этап 3 «Конвейер» | начат: 5 из 10 задач |
-| S3-06 и далее | не начаты |
-| Тесты / lint | **260 passed** локально (Python 3.15.2), Ruff без замечаний |
+| S3-05 — Генератор `.ass` | **done**, смержено в `main` (merge `45c6069`), CI зелёный |
+| S3-06 — Рендер одним проходом | **done**, ветка `task/S3-06-render` (PR ещё не открыт) |
+| Этап 3 «Конвейер» | начат: 6 из 10 задач |
+| S3-07 и далее | не начаты |
+| Тесты / lint | **288 passed** локально (Python 3.15.2), Ruff без замечаний |
 | CI на PR #3 | **зелёный** (`Ruff and pytest (Python 3.11)`, 25 s) |
 | Docker-образ | **собран и проверен** (2026-11-30): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass`/libass, `Montserrat ExtraBold`, `import shorteditor.pipeline.download` |
 
-## 3. Что добавлено в S3-01, S3-02, S3-03, S3-04 и S3-05
+## 3. Что добавлено в S3-01…S3-06
+
+- `src/shorteditor/pipeline/render.py` (S3-06):
+  - `resolve_fps` — `fps: auto` наследует исходник до 60; `downsample_60fps_to_30` включает 30 для 60-fps исходников; явное число из конфига имеет приоритет;
+  - `build_filter_graph` — `split` → blur-копия на весь кадр (`scale` cover + `crop` + `gblur`/`boxblur`) → исходник целиком (`scale` contain) → `overlay` → `ass=subtitles.ass`; при выключенном blur — `pad` чёрным;
+  - `build_render_command` / `build_shrink_command` — чистые функции, тестируются без ffmpeg;
+  - `FfmpegRenderer` — `ffprobe` fps, один проход ffmpeg (`libx264`, preset/crf/audio из конфига, `+faststart`), повторное сжатие `crf += 4` на готовом файле;
+  - `RenderStep` — `rendering`: транскрипт из БД → `postprocess` → `.ass` → рендер → контроль `max_size_mb` → `sent_for_review`;
+  - файлы: `data/rendered/<clip_id>/render.mp4` и `subtitles.ass`.
+- `RenderConfig`: `directory`, `ffmpeg_binary`, `ffprobe_binary`, `timeout_seconds`, `downsample_60fps_to_30` (добавлены в `config.example.yaml`).
+- `run_command` принимает `cwd` — ffmpeg запускается из каталога клипа, поэтому `ass=subtitles.ass` не требует экранирования пути.
 
 - `src/shorteditor/pipeline/subtitles.py` (S3-05):
   - `format_ass_time` — `h:mm:ss.cc` с округлением до сантисекунд;
@@ -83,20 +94,21 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 
 - Реальные `yt-dlp` (2026.11.23) и `ffprobe` (ffmpeg 9.0.2) проверены вручную: публичный MP4 скачан через `YtDlpFetcher` (2,8 МБ, 5,76 с) и принят `FfprobeProbe`, а заведомо битый файл отвергнут самим ffprobe. Живой клип именно с Twitch не скачивался — проверена общая цепочка, не экстрактор Twitch.
 - Docker-образ собран и проверен 2026-11-30 (`shorteditor:dev`): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass` (libass), `fc-match "Montserrat ExtraBold"` резолвится в `Montserrat-ExtraBold.ttf`, `import shorteditor.pipeline.download` проходит, запуск без env — `exit 1` с перечнем переменных.
-- Тесты в контейнере: `python:3.11-slim` (копия дерева с `chmod 644` для `.py` из-за артефакта bind-mount) → Ruff чистый, `259 passed + 1 skipped` (интеграционный тест ffmpeg пропущен — в slim-образе нет ffmpeg). Локально — 260 passed.
+- Тесты в контейнере: `python:3.11-slim` (копия дерева с `chmod 644` для `.py` из-за артефакта bind-mount) → Ruff чистый, `287 passed + 1 skipped` (интеграционные тесты ffmpeg пропущены — в slim-образе нет бинарников). Локально — 288 passed.
 - S3-05: сгенерированный `.ass` прогнан через `ffmpeg -vf ass=...` (libass, ffmpeg 9.0.2) без ошибок парсинга; как выглядят строки на реальном кадре и не перекрывает ли хук субтитры — не смотрели.
+- S3-06: реальный рендер проверен на синтетическом 1-секундном клипе 320×240/30 fps: выход 1080×1920, 30 fps, файл валиден; живой Twitch-клип 30–60 с не рендерился, время и качество на 2 vCPU неизвестны. Команда сжатия `crf+4` проверена только stub-рендерером, не реальным ffmpeg.
 - Извлечение аудио проверено только на синтетическом сэмпле (1 с синуса); живой клип Twitch не обрабатывался.
 - Живой клип именно с Twitch не скачивался; проверена общая цепочка yt-dlp → ffprobe, а не экстрактор Twitch.
 - Живой Telegram (polling, карточки, кнопки), как и раньше, не проверялся.
 - S3-03: реальная модель faster-whisper не запускалась (модели не скачивались, `faster-whisper` ставится extra `asr`), качество распознавания и время на 2 vCPU неизвестны; fallback проверен только stub-провайдером.
 - S3-04: список филлеров и правило схлопывания повторов проверены на синтетике; на живой русской речи (слова-паразиты, оговорки) не калибровались, ложные удаления возможны.
 - Образ с `.[asr]` не пересобирался: установка faster-whisper/ctranslate2 в Dockerfile добавлена, но фактическая сборка и размер образа не проверены.
-- Сквозной конвейер не работает: worker обрабатывает `approved`/`downloading`/`transcribing`; после `transcribing` клип переходит в `rendering` и останавливается — шага рендера (S3-06) ещё нет.
+- Сквозной конвейер доходит до `sent_for_review`: worker обрабатывает `approved`/`downloading`/`transcribing`/`rendering`; дальше клип ждёт модерацию №2 (S3-07), поэтому готовое видео в Telegram не отправляется и публикации нет.
 - `data/downloads/` не чистится после успешного рендера/публикации — очистка появится вместе с публикацией (S4-02), до этого каталог растёт.
 
 ## 5. Следующий шаг
 
-**S3-06 · Рендер одним проходом** (`src/shorteditor/pipeline/render.py`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-06 и история), затем `docs/SPEC.md` §3.6 и `docs/ARCHITECTURE.md`. Собрать ffmpeg-фильтр: 1080×1920, размытая копия кадра на весь кадр (`gblur`/`boxblur` из `render.background_blur`), исходник целиком (contain, без кропа/зума), субтитры фильтром `ass=` из `pipeline/subtitles.py`; кодирование `libx264 preset medium crf 20` + AAC 192k + `-movflags +faststart`; `fps: auto` не выше 60; статус `rendering` → `sent_for_review`, файл в `data/rendered/`. Вход — `transcript_json` из `clips` + `source.mp4`, поэтому шаг должен сам вызвать `words_from_json` → `postprocess` → `build_ass`.
+**S3-07 · Модерация №2 и переделка** (`src/shorteditor/bot/handlers/review.py`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-07 и история), затем `docs/SPEC.md` §3.7 и `docs/ARCHITECTURE.md`. Нужно: после `rendering` → `sent_for_review` отправить админу готовый ролик с кнопками «Опубликовать» / «На переделку» / «Отказ»; переделка — правка текста субтитров (≤ 1000 символов, число слов должно совпадать с транскриптом), karaoke on/off, хук; после правки — `revision` → `rendering` без повторного ASR (транскрипт уже в `clips.transcript_json`); отказ → `rejected`; версии рендера сохраняются. Учесть, что `RenderStep` сейчас пишет `data/rendered/<clip_id>/render.mp4` и перезаписывает его — для версий понадобится суффикс/каталог.
 
 ## 6. Окружение этой сессии
 
@@ -116,7 +128,7 @@ python -m pytest
 python -m ruff check .
 ```
 
-Ожидаемо: `260 passed`, Ruff без замечаний.
+Ожидаемо: `288 passed`, Ruff без замечаний.
 
 ---
 

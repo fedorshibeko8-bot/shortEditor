@@ -31,7 +31,12 @@ class CommandResult:
 CommandRunner = Callable[[Sequence[str], float], Awaitable[CommandResult]]
 
 
-async def run_command(args: Sequence[str], timeout: float) -> CommandResult:
+async def run_command(
+    args: Sequence[str],
+    timeout: float,
+    *,
+    cwd: str | Path | None = None,
+) -> CommandResult:
     """Run an external command and capture its output, killing it on timeout."""
     if timeout <= 0:
         raise ValueError("timeout must be greater than 0")
@@ -41,6 +46,7 @@ async def run_command(args: Sequence[str], timeout: float) -> CommandResult:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            cwd=str(cwd) if cwd is not None else None,
         )
     except OSError as exc:
         raise DownloadError(f"cannot run {Path(args[0]).name}: {exc}") from exc

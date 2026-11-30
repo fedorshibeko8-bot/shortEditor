@@ -77,9 +77,14 @@ subtitles:
     position_y_percent: 12
 
 render:
+  directory: data/rendered  # <directory>/<clip_id>/render.mp4 + subtitles.ass
+  ffmpeg_binary: ffmpeg
+  ffprobe_binary: ffprobe
+  timeout_seconds: 900
   width: 1080
   height: 1920
   fps: auto
+  downsample_60fps_to_30: false  # экономия времени рендера для исходников 60 fps
   video_codec: libx264
   preset: medium
   crf: 20

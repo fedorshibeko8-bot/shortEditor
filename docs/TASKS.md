@@ -4,7 +4,7 @@
 Правила ведения — в `AGENTS.md` §3–§5. Здесь только статусы и факты; обсуждения — в `docs/DECISIONS.md`.
 
 **Легенда статусов:** `todo` · `in_progress` · `blocked` · `review` · `done`
-**Последнее обновление:** 2026-11-30 · S3-05 (генератор `.ass`) готова; следующая задача S3-06.
+**Последнее обновление:** 2026-11-30 · S3-06 (рендер одним проходом) готова; следующая задача S3-07.
 
 ---
 
@@ -15,10 +15,10 @@
 | 0. Каркас репозитория | 4 | 4 | 0 | 0 | 0 |
 | 1. Каркас приложения | 8 | 8 | 0 | 0 | 0 |
 | 2. Парсер | 5 | 5 | 0 | 0 | 0 |
-| 3. Конвейер | 10 | 5 | 0 | 0 | 5 |
+| 3. Конвейер | 10 | 6 | 0 | 0 | 4 |
 | 4. Публикация | 4 | 0 | 0 | 0 | 4 |
 | 5. Доработки | 4 | 0 | 0 | 0 | 4 |
-| **Итого** | **35** | **22** | **0** | **0** | **13** |
+| **Итого** | **35** | **23** | **0** | **0** | **12** |
 
 ---
 
@@ -276,16 +276,16 @@
   - [x] snapshot-тесты на готовый `.ass`
 
 ### S3-06 · Рендер одним проходом
-- status: todo
-- owner: —
+- status: done
+- owner: agent (OpenCode), 2026-11-30
 - depends on: S3-05, S3-01, S1-03
 - area: `src/shorteditor/pipeline/render.py`
 - acceptance:
-  - [ ] 1080×1920: размытая копия на весь кадр + исходник целиком (contain) + `ass=` субтитры
-  - [ ] libx264 preset medium crf 20, AAC 192k, `-movflags +faststart`
-  - [ ] исходник не кропается и не зумится
-  - [ ] статус `rendering` → `sent_for_review`, файл в `data/rendered/`
-  - [ ] `fps: auto`, не выше 60, с допустимым даунсемплом исходника 60 fps до 30 по конфигу
+  - [x] 1080×1920: размытая копия на весь кадр + исходник целиком (contain) + `ass=` субтитры
+  - [x] libx264 preset medium crf 20, AAC 192k, `-movflags +faststart`
+  - [x] исходник не кропается и не зумится
+  - [x] статус `rendering` → `sent_for_review`, файл в `data/rendered/`
+  - [x] `fps: auto`, не выше 60, с допустимым даунсемплом исходника 60 fps до 30 по конфигу
 
 ### S3-07 · Модерация №2 и переделка
 - status: todo
@@ -462,4 +462,5 @@
 2026-11-30 · S3-03 · agent (OpenCode) · добавлен `pipeline/transcribe.py`: `Word`/`SegmentQuality`/`Transcription`, протокол `TranscriptionProvider`, `FasterWhisperProvider` с ленивой загрузкой и кешем моделей, `Transcriber` с детерминированным fallback по §3.4 (мало слов, `avg_logprob`, `no_speech_prob`, доля речи), `glossary` без сдвига таймкодов, JSON-сериализация и `TranscribeStep` (`transcribing` → аудио при необходимости → ASR → `transcript_json` → `rendering`); шаг зарегистрирован в `BotApplication`; в конфиг добавлены `device`/`compute_type`, `faster-whisper` вынесен в extra `asr` и ставится в Dockerfile; `run_command` получил `stdin=DEVNULL` (лечит нестабильный `WinError 6` при spawn в этой среде) · проверено: 223 pytest passed локально (три прогона подряд), Ruff без замечаний, импорты и разбор `config.example.yaml`, прогон в `python:3.11-slim` (222 passed + 1 skipped) · не проверено: реальная модель faster-whisper на живом клипе (модели не скачивались), качество распознавания, сборка образа с `.[asr]` · следующий шаг: S3-04 (постобработка текста)
 2026-11-30 · S3-04 · agent (OpenCode) · добавлен `pipeline/text.py`: `SubtitleLine` с таймкодами исходных слов, `normalize_word`, `remove_fillers` (включая многословные «как бы»), `collapse_repeats` (подряд идущие повторы/заикания), `split_into_lines` (жадно по словам, лимиты 25 символов / 6 слов, длинное слово остаётся отдельной строкой) и `postprocess`; филлеры вынесены в `subtitles.fillers` с дефолтным списком и шаблоном конфига; таймкоды не сдвигаются, эмодзи и дефисы не ломаются · проверено: 240 pytest passed локально, Ruff без замечаний, разбор `config.example.yaml`, 239 passed + 1 skipped в `python:3.11-slim` · не проверено: качество филлеров на живой русской речи · следующий шаг: S3-05 (генератор `.ass`)
 2026-11-30 · S3-05 · agent (OpenCode) · добавлен `pipeline/subtitles.py`: `format_ass_time` (`h:mm:ss.cc`), `sanitize_text` (вырезает эмодзи/символы вне шрифта, схлопывает пробелы), `escape_text` (нейтрализует `{ } \`), `group_lines` (до `max_lines` строк в одном событии через `\N`), `build_ass` (Script Info + стили Default/Hook + Dialogue; karaoke `\k` по словам, режим `lines` без тегов, `\an5\pos(540,1152)` из `margin_v_percent`, uppercase, хук отдельным слоем) и `write_ass`; добавлен `subtitles.karaoke_highlight_color` (пусто = как primary) · проверено: 260 pytest passed локально, Ruff без замечаний, сгенерированный `.ass` прогнан через ffmpeg/libass · не проверено: визуальные метрики на реальном кадре, прогон в `python:3.11-slim` · следующий шаг: S3-06 (рендер одним проходом)
+2026-11-30 · S3-06 · agent (OpenCode) · добавлен `pipeline/render.py`: `FfmpegRenderer` (ffprobe fps, один проход `filter_complex`: split → scale-cover + crop + gblur/boxblur → scale-contain → overlay → `ass=`, libx264/crf/AAC/faststart, cwd = каталог клипа, чтобы имя `.ass` не экранировать), `resolve_fps` (auto ≤ 60, даунсемпл 60→30 по `downsample_60fps_to_30`), `RenderStep` (`rendering`: transcript → `postprocess` → `build_ass` → рендер → сжатие crf+4 до 2 раз при превышении `max_size_mb` → `sent_for_review`), `run_command` получил `cwd`; шаг зарегистрирован в `BotApplication`; в `render` добавлены `directory`, `ffmpeg_binary`, `ffprobe_binary`, `timeout_seconds`, `downsample_60fps_to_30` · проверено: 288 pytest passed локально, включая реальный рендер 1-секундного синтетического клипа (1080×1920, 30 fps, ffmpeg 9.0.2), Ruff без замечаний · не проверено: живой Twitch-клип, качество картинки/субтитров на реальном кадре, время рендера 30–60 с клипа на 2 vCPU, прогон в `python:3.11-slim` · следующий шаг: S3-07 (модерация №2 и переделка)
 ```
