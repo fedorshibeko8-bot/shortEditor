@@ -68,6 +68,7 @@ subtitles:
   max_words_per_line: 6
   max_lines: 2
   uppercase: false
+  fillers: ["э", "эм", "ээ", "ну", "вот", "типа", "как бы", "короче"]  # удаляются из субтитров
   hook:
     enabled: false
     text: ""                 # либо задаётся админом при переделке
