@@ -1,0 +1,414 @@
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+
+from shorteditor.core.config import RenderConfig, SubtitlesConfig
+from shorteditor.core.statuses import ClipStatus
+from shorteditor.pipeline.render import (
+    ASS_FILENAME,
+    RENDER_FILENAME,
+    FfmpegRenderer,
+    RenderError,
+    RenderStep,
+    build_filter_graph,
+    build_render_command,
+    build_shrink_command,
+    parse_frame_rate,
+    render_directory,
+    resolve_fps,
+)
+from shorteditor.pipeline.transcribe import TranscriptionError, Word, words_to_json
+from shorteditor.storage.database import initialize_database
+from shorteditor.storage.repository import ClipRepository
+
+
+def config(**overrides: object) -> RenderConfig:
+    values: dict[str, object] = {
+        "width": 1080,
+        "height": 1920,
+        "fps": "auto",
+        "video_codec": "libx264",
+        "preset": "medium",
+        "crf": 20,
+        "audio_codec": "aac",
+        "audio_bitrate": "192k",
+        "max_size_mb": 45,
+        "crf_step": 4,
+        "max_size_retries": 2,
+    }
+    values.update(overrides)
+    return RenderConfig(**values)  # type: ignore[arg-type]
+
+
+def transcript() -> str:
+    return words_to_json(
+        [
+            Word(0.0, 0.4, "Привет"),
+            Word(0.4, 0.8, "мир"),
+            Word(0.8, 1.2, "это"),
+            Word(1.2, 1.6, "тестовый"),
+            Word(1.6, 2.0, "ролик"),
+            Word(2.0, 2.4, "клип"),
+        ]
+    )
+
+
+class FakeRenderer:
+    def __init__(
+        self,
+        *,
+        fps: float = 30.0,
+        size: int = 4096,
+        shrink_size: int = 1024,
+        fail: Exception | None = None,
+    ) -> None:
+        self.fps = fps
+        self.size = size
+        self.shrink_size = shrink_size
+        self.fail = fail
+        self.rendered: list[int | None] = []
+        self.crfs: list[int] = []
+
+    async def probe_fps(self, source: Path) -> float:
+        return self.fps
+
+    async def render(self, source: Path, output: Path, *, fps: int | None) -> Path:
+        self.rendered.append(fps)
+        if self.fail is not None:
+            raise self.fail
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"x" * self.size)
+        return output
+
+    async def shrink(self, output: Path, *, crf: int) -> Path:
+        self.crfs.append(crf)
+        output.write_bytes(b"x" * self.shrink_size)
+        return output
+
+
+async def prepare_clip(
+    tmp_path: Path,
+    *,
+    status: ClipStatus = ClipStatus.RENDERING,
+    payload: str | None = None,
+    with_source: bool = True,
+) -> ClipRepository:
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    await repository.create_clip("clip-1")
+    for target in (
+        ClipStatus.SENT_TO_ADMIN,
+        ClipStatus.APPROVED,
+        ClipStatus.DOWNLOADING,
+        ClipStatus.TRANSCRIBING,
+        ClipStatus.RENDERING,
+    ):
+        await repository.transition("clip-1", target)
+        if target is status:
+            break
+    await repository.save_transcript("clip-1", transcript() if payload is None else payload)
+    if with_source:
+        source = tmp_path / "downloads" / "clip-1" / "source.mp4"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"fake video")
+    return repository
+
+
+def make_step(
+    repository: ClipRepository,
+    renderer: FakeRenderer,
+    tmp_path: Path,
+    *,
+    render_config: RenderConfig | None = None,
+) -> RenderStep:
+    return RenderStep(
+        repository,
+        renderer,
+        render_config or config(directory=str(tmp_path / "rendered")),
+        SubtitlesConfig(),
+        downloads_directory=tmp_path / "downloads",
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_fps", "overrides", "expected"),
+    [
+        (30.0, {}, None),
+        (59.94, {}, None),
+        (120.0, {}, 60),
+        (60.0, {"downsample_60fps_to_30": True}, 30),
+        (30.0, {"downsample_60fps_to_30": True}, None),
+        (120.0, {"downsample_60fps_to_30": True}, 60),
+        (0.0, {}, None),
+        (30.0, {"fps": 25}, 25),
+        (60.0, {"fps": 30}, 30),
+    ],
+)
+def test_resolve_fps(
+    source_fps: float,
+    overrides: dict[str, object],
+    expected: int | None,
+) -> None:
+    assert resolve_fps(source_fps, config(**overrides)) == expected
+
+
+def test_filter_graph_blurs_background_and_keeps_source_contain() -> None:
+    graph = build_filter_graph(config(), fps=None)
+
+    assert "[0:v]split=2[bg][fg]" in graph
+    assert "scale=1080:1920:force_original_aspect_ratio=increase" in graph
+    assert "crop=1080:1920,gblur=sigma=20" in graph
+    assert "force_original_aspect_ratio=decrease" in graph
+    assert "overlay=(W-w)/2:(H-h)/2[base]" in graph
+    assert "[base]ass=subtitles.ass[vout]" in graph
+    assert "fps=" not in graph
+
+
+def test_filter_graph_supports_boxblur_pad_and_fps() -> None:
+    graph = build_filter_graph(
+        config(
+            background_blur={"enabled": False, "mode": "boxblur", "sigma": 20},
+        ),
+        fps=30,
+    )
+
+    assert "pad=1080:1920" in graph
+    assert "gblur" not in graph
+    assert "[base]fps=30[fpsv]" in graph
+    assert "[fpsv]ass=subtitles.ass[vout]" in graph
+
+    box = build_filter_graph(
+        config(background_blur={"enabled": True, "mode": "boxblur", "sigma": 12}),
+        fps=None,
+    )
+    assert "boxblur=12:1" in box
+
+
+def test_render_command_encodes_vertical_video(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    output = tmp_path / "render.mp4"
+
+    command = build_render_command(source, output, config(), fps=30)
+
+    assert command[0] == "ffmpeg"
+    assert command[command.index("-filter_complex") + 1].startswith("[0:v]split=2")
+    assert command[command.index("-map") + 1] == "[vout]"
+    assert command[command.index("-c:v") + 1] == "libx264"
+    assert command[command.index("-preset") + 1] == "medium"
+    assert command[command.index("-crf") + 1] == "20"
+    assert command[command.index("-pix_fmt") + 1] == "yuv420p"
+    assert command[command.index("-c:a") + 1] == "aac"
+    assert command[command.index("-b:a") + 1] == "192k"
+    assert command[command.index("-movflags") + 1] == "+faststart"
+    assert command[-1] == str(output)
+
+
+def test_shrink_command_reencodes_video_only(tmp_path: Path) -> None:
+    command = build_shrink_command(
+        tmp_path / "render.mp4", tmp_path / "next.mp4", config(), crf=24
+    )
+
+    assert command[command.index("-crf") + 1] == "24"
+    assert command[command.index("-c:a") + 1] == "copy"
+    assert command[command.index("-movflags") + 1] == "+faststart"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ("30/1\n", 30.0),
+        ("30000/1001\n", pytest.approx(29.97, abs=0.01)),
+        ("60", 60.0),
+    ],
+)
+def test_parse_frame_rate(payload: str, expected: float) -> None:
+    assert parse_frame_rate(payload) == expected
+
+
+@pytest.mark.parametrize("payload", ["", "0/0", "abc"])
+def test_parse_frame_rate_rejects_garbage(payload: str) -> None:
+    with pytest.raises(RenderError):
+        parse_frame_rate(payload)
+
+
+def test_render_directory_is_deterministic() -> None:
+    assert render_directory(config(directory="data/rendered"), "abc") == Path(
+        "data/rendered/abc"
+    )
+
+
+@pytest.mark.asyncio
+async def test_step_renders_and_moves_to_review(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    renderer = FakeRenderer()
+
+    await make_step(repository, renderer, tmp_path)("clip-1")
+
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
+    workdir = tmp_path / "rendered" / "clip-1"
+    assert (workdir / RENDER_FILENAME).is_file()
+    ass = (workdir / ASS_FILENAME).read_text(encoding="utf-8")
+    assert "Dialogue:" in ass
+    assert "\\k" in ass
+    assert renderer.rendered == [None]
+
+
+@pytest.mark.asyncio
+async def test_step_passes_resolved_fps_to_renderer(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    renderer = FakeRenderer(fps=120.0)
+
+    await make_step(repository, renderer, tmp_path)("clip-1")
+
+    assert renderer.rendered == [60]
+
+
+@pytest.mark.asyncio
+async def test_step_rejects_missing_or_empty_transcript(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path, payload="[]")
+
+    with pytest.raises(RenderError, match="empty transcript"):
+        await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+
+    repository = await prepare_clip(tmp_path / "other", payload="not json")
+    with pytest.raises(TranscriptionError):
+        await make_step(repository, FakeRenderer(), tmp_path / "other")("clip-1")
+
+
+@pytest.mark.asyncio
+async def test_step_rejects_wrong_status_and_missing_source(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path, status=ClipStatus.TRANSCRIBING)
+    with pytest.raises(RenderError, match="expected rendering"):
+        await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+
+    repository = await prepare_clip(tmp_path / "other", with_source=False)
+    with pytest.raises(RenderError, match="source video is missing"):
+        await make_step(repository, FakeRenderer(), tmp_path / "other")("clip-1")
+
+
+@pytest.mark.asyncio
+async def test_step_cleans_partial_output_on_render_failure(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    renderer = FakeRenderer(fail=RenderError("boom"))
+
+    with pytest.raises(RenderError, match="boom"):
+        await make_step(repository, renderer, tmp_path)("clip-1")
+
+    assert not (tmp_path / "rendered" / "clip-1" / RENDER_FILENAME).exists()
+    assert await repository.get_status("clip-1") == ClipStatus.RENDERING
+
+
+@pytest.mark.asyncio
+async def test_step_shrinks_oversized_render_until_it_fits(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    renderer = FakeRenderer(size=2 * 1024 * 1024, shrink_size=512 * 1024)
+
+    await make_step(
+        repository,
+        renderer,
+        tmp_path,
+        render_config=config(directory=str(tmp_path / "rendered"), max_size_mb=1),
+    )("clip-1")
+
+    assert renderer.crfs == [24]
+    assert (tmp_path / "rendered" / "clip-1" / RENDER_FILENAME).stat().st_size == 512 * 1024
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
+
+
+@pytest.mark.asyncio
+async def test_step_gives_up_after_max_shrink_attempts(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    renderer = FakeRenderer(size=2 * 1024 * 1024, shrink_size=2 * 1024 * 1024)
+
+    await make_step(
+        repository,
+        renderer,
+        tmp_path,
+        render_config=config(directory=str(tmp_path / "rendered"), max_size_mb=1),
+    )("clip-1")
+
+    assert renderer.crfs == [24, 28]
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
+
+
+FFMPEG = shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe")
+
+
+@pytest.mark.skipif(not FFMPEG or not FFPROBE, reason="ffmpeg/ffprobe not installed")
+@pytest.mark.asyncio
+async def test_ffmpeg_renderer_produces_vertical_video(tmp_path: Path) -> None:
+    from shorteditor.pipeline.download import run_command
+
+    source = tmp_path / "source.mp4"
+    await run_command(
+        [
+            FFMPEG,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440",
+            "-t",
+            "1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(source),
+        ],
+        120,
+    )
+    renderer = FfmpegRenderer(config(directory=str(tmp_path / "rendered")))
+    workdir = tmp_path / "rendered" / "clip-1"
+    workdir.mkdir(parents=True)
+    (workdir / ASS_FILENAME).write_text(
+        build_ass_for_test(),
+        encoding="utf-8",
+    )
+    output = workdir / RENDER_FILENAME
+
+    await renderer.render(source, output, fps=30)
+
+    assert output.is_file() and output.stat().st_size > 0
+    assert await renderer.probe_fps(output) == pytest.approx(30.0, abs=0.1)
+    probe = await run_command(
+        [
+            FFPROBE,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+            str(output),
+        ],
+        60,
+    )
+    assert probe.stdout.strip() == "1080,1920"
+
+
+def build_ass_for_test() -> str:
+    from shorteditor.pipeline.subtitles import build_ass
+    from shorteditor.pipeline.text import SubtitleLine
+
+    return build_ass(
+        [SubtitleLine(words=(Word(0.0, 0.5, "тест"),), text="тест")],
+        SubtitlesConfig(),
+    )

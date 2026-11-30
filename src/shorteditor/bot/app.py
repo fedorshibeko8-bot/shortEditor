@@ -33,6 +33,7 @@ from shorteditor.core.statuses import ClipStatus
 from shorteditor.core.worker import StepHandler, Worker
 from shorteditor.pipeline.audio import FfmpegAudioExtractor
 from shorteditor.pipeline.download import DownloadStep, FfprobeProbe, YtDlpFetcher
+from shorteditor.pipeline.render import FfmpegRenderer, RenderStep
 from shorteditor.pipeline.transcribe import Transcriber, TranscribeStep
 from shorteditor.storage.database import initialize_database
 from shorteditor.storage.repository import ClipRepository
@@ -104,10 +105,18 @@ class BotApplication:
             audio_directory=config.audio.directory,
             downloads_directory=config.download.directory,
         )
+        render = RenderStep(
+            repository,
+            FfmpegRenderer(config.render),
+            config.render,
+            config.subtitles,
+            downloads_directory=config.download.directory,
+        )
         return {
             ClipStatus.APPROVED: download,
             ClipStatus.DOWNLOADING: download,
             ClipStatus.TRANSCRIBING: transcribe,
+            ClipStatus.RENDERING: render,
         }
 
     async def start(self) -> None:

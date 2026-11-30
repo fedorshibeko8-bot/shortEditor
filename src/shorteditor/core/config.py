@@ -148,9 +148,14 @@ class BackgroundBlurConfig(BaseModel):
 class RenderConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    directory: str = "data/rendered"
+    ffmpeg_binary: str = "ffmpeg"
+    ffprobe_binary: str = "ffprobe"
+    timeout_seconds: float = Field(default=900, ge=30)
     width: int = 1080
     height: int = 1920
     fps: Literal["auto"] | int = "auto"
+    downsample_60fps_to_30: bool = False
     video_codec: str = "libx264"
     preset: str = "medium"
     crf: int = 20
