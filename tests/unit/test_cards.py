@@ -153,6 +153,12 @@ async def test_send_candidate_sends_card_then_marks_sent(tmp_path) -> None:
         button.callback_data for button in keyboard.inline_keyboard[0]
     ] == ["clip:approve:clip-1", "clip:reject:clip-1"]
     assert await repository.get_status("clip-1") == ClipStatus.SENT_TO_ADMIN
+    async with aiosqlite.connect(database_path) as db:
+        cursor = await db.execute(
+            "SELECT card_chat_id, card_message_id, card_caption FROM clips WHERE clip_id = 'clip-1'"
+        )
+        card_row = await cursor.fetchone()
+    assert card_row == (77, 4321, bot.calls[0]["caption"])
 
 
 @pytest.mark.asyncio

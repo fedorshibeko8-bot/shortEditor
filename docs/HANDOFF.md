@@ -2,7 +2,7 @@
 
 **Обновлено:** 2026-11-30
 **Обновил:** agent (OpenCode)
-**Ветка:** `main` (= `origin/main`); ветка `task/S2-04-filters-ui` смержена
+**Ветка:** `main` (= `origin/main`); ветка `task/S2-05-candidate-ttl` смержена
 
 ## 1. Что это за проект
 
@@ -24,10 +24,14 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 | S2-02 — Фильтры и дедупликация | **done**, смержено и проверено |
 | S2-03 — карточка кандидата в TG | **done**, смержено и проверено |
 | S2-04 — редактирование фильтров из TG | **done**, смержено и проверено |
-| S2-05 и далее | не начаты |
-| Тесты / lint | 164 passed; Ruff без замечаний |
+| S2-05 — TTL карточек модерации | **done**, смержено и проверено |
+| Этап 2 «Парсер» | закрыт полностью |
+| S3-01 и далее | не начаты |
+| Тесты / lint | 174 passed; Ruff без замечаний |
 
 S2-04: `ConfigManager` поддерживает `load_or_defaults()`, overlay `data/parser_overrides.yaml` и атомарный `update_parser()` с валидацией `ParserConfig`; `bot/filters.py` обрабатывает разрешённые фильтры и `/filters set`; обработчик и `BotApplication` используют manager. Unit-тесты — в `tests/unit/test_config.py` и `tests/unit/test_bot_filters.py`. Проверки: 164 passed локально и в `python:3.11-slim`, Ruff чистый, импорты без сети.
+
+S2-05: миграция БД v3 добавляет `card_chat_id`, `card_message_id`, `card_caption`; `ClipRepository.mark_sent_to_admin` атомарно привязывает карточку к клипу, `expire_candidates` переводит просроченные `sent_to_admin` в `rejected` с причиной `expired`. `bot/expiry.py` редактирует карточки (подпись + «⏳ Просрочено», кнопки убираются); ошибка Telegram логируется и не откатывает статус. Job `candidate_ttl_scan` регистрируется приложением с TTL из `parser.candidate_ttl_hours`. `/status` считает `rejected` без `expired` и показывает `expired (auto)` отдельной строкой. Проверки: 174 passed локально и в `python:3.11-slim`, Ruff чистый, импорты без сети.
 
 Worker забирает только переданные ему статусы и обработчики; до появления реальных шагов конвейера он не запускается в приложении. Захват и увеличение `attempt_count` атомарны в `BEGIN IMMEDIATE`; TTL 15 минут очищается при старте и опросе очереди. Ошибки повторяются до `queue.max_attempts`, затем фиксируются как `failed` вместе с событием и одним уведомлением через интерфейс notifier.
 
@@ -58,11 +62,12 @@ S2-02 добавляет `parser/filters.py`: `FilterSettings`/`build_settings` 
 - Троттлинг алертов живёт в памяти: после рестарта возможен повторный алерт раньше, чем через `disk_alert_repeat_hours`.
 - Поведение после `kill -9` проверено имитацией старого `claimed_at` и перезапуском worker, но не реальным убийством процесса.
 - SQLite advisory-lock проверен на одном процессе; конкурентная работа двух реальных процессов на одном файле SQLite не проверялась.
-- Реальные parser/digest/TTL jobs пока не передаются приложению; проверены расписания и lifecycle scheduler.
+- Реальные parser/digest jobs пока не передаются приложению; `candidate_ttl_scan` и `disk_check` регистрируются автоматически. Проверены расписания и lifecycle scheduler.
 - Реальный запрос к Twitch с боевыми ключами, фактический rate limit и поведение при длительном 429 не проверялись (реальный запрос не запускался и не нужен для unit-тестов).
 - S2-02: реальные Helix `/games` и `/users` с боевыми ключами не запрашивались; поведение при опечатке в конфиге на живой установке (ошибка резолва в job) не проверялось.
 - S2-03: живая отправка фото-карточки и нажатия кнопок в Telegram не проверялись; поведение при устаревшем сообщении (нельзя убрать клавиатуру) покрыто только обработкой `AiogramError`, реальный ответ Bot API не наблюдался.
-- S2-04: `python -m pytest -q`, `python -m ruff check .`, `python -c "import shorteditor.bot"` и `python -c "import shorteditor.bot.filters"` каждая команда запускалась четыре раза; все попытки прерваны `Отказано в доступе (os error 5)`. Git status/diff и создание `task/S2-04-filters-ui` также не выполнены. Не проверены живая команда `/filters` в Telegram и сохранение overlay после рестарта контейнера с volume.
+- S2-04: проверена локально и в `python:3.11-slim` (164 passed, Ruff чистый); не проверены живая команда `/filters` в Telegram и сохранение overlay после рестарта контейнера с volume.
+- S2-05: не проверены живое редактирование карточек в Telegram, поведение при превышении лимита длины caption и фактический интервал скана в контейнере.
 - Реальное кеширование модели Whisper: volume `/models` и `HF_HOME=/models` настроены, но модель ещё не скачивалась (появится в S3-03).
 - Рендер `.ass` через `ass=` — до S3-06 нечего проверять.
 - Запуск под пользователем `app` на Linux-сервере с bind-mount: на Docker Desktop Windows права маскируются, на Ubuntu возможны проблемы с владельцем `./data`. Проверить при первом деплое на сервер.
@@ -74,13 +79,14 @@ S2-03 добавляет `bot/cards.py`: `CandidateCard`, `format_card` (HTML-п
 
 ## 4. Следующий шаг
 
-**S2-04 · Редактирование фильтров из TG** заблокирована до восстановления shell. Сначала открыть `docs/TASKS.md` (карточку и историю), затем проверить `git status`/`git diff`, создать или переключиться на `task/S2-04-filters-ui`, выполнить четыре обязательные проверки, обновить acceptance и завершить двумя отдельными коммитами. После закрытия S2-04 следующий этап — S2-05. Этап 1 закрыт; S2-01, S2-02 и S2-03 готовы, S2-04 пока не подтверждена.
+**S3-01 · Скачивание клипа** (`src/shorteditor/pipeline/download.py`) — следующая свободная задача. Сначала открыть `docs/TASKS.md` (карточку S3-01 и историю), затем `docs/SPEC.md` §5 и `docs/ARCHITECTURE.md`. Блокер один: скачивание разрешено только после одобрения админа, поэтому S3-01 подключается к статусу `approved`.
 
-Проверки S2-03, фактически запущенные:
-- `python -m pytest -q` — 127 passed.
+По просьбе пользователя работа остановлена после S2-05: новые задачи не начаты, ветка `task/S2-05-candidate-ttl` смержена в `main` и запушена.
+
+Проверки S2-05, фактически запущенные:
+- `python -m pytest -q` — 174 passed локально; те же 174 в `python:3.11-slim`.
 - `python -m ruff check .` — без замечаний.
-- `python -c "import shorteditor.bot"` и `python -c "import shorteditor.bot.cards"` — успешно.
-- Не проверено: живая отправка фото и нажатия кнопок в Telegram, поведение устаревшего сообщения.
+- `python -c "import shorteditor.bot.app, shorteditor.bot.expiry, shorteditor.storage.repository"` — успешно.
 
 ## 5. Публикация
 
@@ -91,8 +97,9 @@ S2-03 добавляет `bot/cards.py`: `CandidateCard`, `format_card` (HTML-п
 - Windows, рабочий каталог `C:\Users\Lenovo\Desktop\shortEditor`.
 - Python 3.15.2 (пакет требует ≥ 3.11; прод-образ и CI — 3.11).
 - Docker Desktop + Engine 29.9.3, Compose CLI v5.7.0.
-- pytest 9.2.0, 127 тестов; Ruff 0.11+.
+- pytest 9.2.0, 174 теста; Ruff 0.11+.
 - Copilot CLI на этой машине: запускать с `--allow-all --no-ask-user --no-eager-powershell-resolution`; опции `--deny-tool` и `--usage-output-file` на Windows ломают запуск `pwsh` (`Отказано в доступе (os error 5)`) — push запрещать инструкцией в промпте, а не deny-rule.
+- С 2026-11-30 Copilot CLI отвечает `Access denied by policy settings (Request ID ...)`: подписка/политика не даёт доступ к CLI. Задачи S1-07…S2-05 доведены вручную агентом OpenCode.
 
 ## 7. Как проверить, что проект «жив»
 
@@ -105,7 +112,7 @@ docker run --rm shorteditor:dev sh -c "ffmpeg -version | head -1; fc-match 'Mont
 docker run --rm shorteditor:dev; echo "exit=$?"
 ```
 
-Ожидаемо: 127 passed, Ruff чистый, конфиг валиден, ffmpeg 5.1.x, `Montserrat-ExtraBold.ttf`, последняя команда — `Startup error: required environment variables ...` и `exit=1`.
+Ожидаемо: 174 passed, Ruff чистый, конфиг валиден, ffmpeg 5.1.x, `Montserrat-ExtraBold.ttf`, последняя команда — `Startup error: required environment variables ...` и `exit=1`.
 
 ---
 

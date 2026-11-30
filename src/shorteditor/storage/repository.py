@@ -18,6 +18,14 @@ class AttemptResult:
     failed: bool
 
 
+@dataclass(frozen=True)
+class ExpiredCandidate:
+    clip_id: str
+    chat_id: int | None
+    message_id: int | None
+    caption: str | None
+
+
 class ClipRepository:
     def __init__(self, database_path: str | Path) -> None:
         self.database_path = str(database_path)
@@ -131,6 +139,145 @@ class ClipRepository:
             )
             await db.commit()
             return True
+
+    async def mark_sent_to_admin(
+        self,
+        clip_id: str,
+        *,
+        chat_id: int,
+        message_id: int,
+        caption: str,
+    ) -> bool:
+        """Attach a sent moderation card to a new clip and mark it for review."""
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                "SELECT status FROM clips WHERE clip_id = ?",
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None or ClipStatus(row[0]) is not ClipStatus.NEW:
+                await db.rollback()
+                return False
+            cursor = await db.execute(
+                """
+                UPDATE clips
+                SET status = ?,
+                    sent_to_admin_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                    card_chat_id = ?,
+                    card_message_id = ?,
+                    card_caption = ?,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE clip_id = ? AND status = ?
+                """,
+                (
+                    ClipStatus.SENT_TO_ADMIN.value,
+                    chat_id,
+                    message_id,
+                    caption,
+                    clip_id,
+                    ClipStatus.NEW.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                await db.rollback()
+                return False
+            await db.execute(
+                """
+                INSERT INTO events(clip_id, status, stage, event_type, payload_json)
+                VALUES (?, ?, ?, 'status_transition', ?)
+                """,
+                (
+                    clip_id,
+                    ClipStatus.SENT_TO_ADMIN.value,
+                    ClipStatus.SENT_TO_ADMIN.value,
+                    json.dumps(
+                        {
+                            "from": ClipStatus.NEW.value,
+                            "to": ClipStatus.SENT_TO_ADMIN.value,
+                        }
+                    ),
+                ),
+            )
+            await db.commit()
+            return True
+
+    async def expire_candidates(
+        self,
+        ttl_hours: int,
+        limit: int = 50,
+    ) -> list[ExpiredCandidate]:
+        """Reject moderation cards left unanswered for longer than the TTL."""
+        if ttl_hours < 1:
+            raise ValueError("ttl_hours must be at least 1")
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+
+        expired: list[ExpiredCandidate] = []
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                """
+                SELECT clip_id, card_chat_id, card_message_id, card_caption
+                FROM clips
+                WHERE status = ?
+                  AND sent_to_admin_at IS NOT NULL
+                  AND sent_to_admin_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)
+                ORDER BY sent_to_admin_at
+                LIMIT ?
+                """,
+                (
+                    ClipStatus.SENT_TO_ADMIN.value,
+                    f"-{ttl_hours} hours",
+                    limit,
+                ),
+            )
+            rows = await cursor.fetchall()
+            for clip_id, chat_id, message_id, caption in rows:
+                cursor = await db.execute(
+                    """
+                    UPDATE clips
+                    SET status = ?,
+                        rejection_reason = 'expired',
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE clip_id = ? AND status = ?
+                    """,
+                    (
+                        ClipStatus.REJECTED.value,
+                        clip_id,
+                        ClipStatus.SENT_TO_ADMIN.value,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    continue
+                await db.execute(
+                    """
+                    INSERT INTO events(clip_id, status, stage, event_type, payload_json)
+                    VALUES (?, ?, ?, 'status_transition', ?)
+                    """,
+                    (
+                        clip_id,
+                        ClipStatus.REJECTED.value,
+                        ClipStatus.REJECTED.value,
+                        json.dumps(
+                            {
+                                "from": ClipStatus.SENT_TO_ADMIN.value,
+                                "to": ClipStatus.REJECTED.value,
+                                "reason": "expired",
+                            }
+                        ),
+                    ),
+                )
+                expired.append(
+                    ExpiredCandidate(
+                        clip_id=str(clip_id),
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        caption=caption,
+                    )
+                )
+            await db.commit()
+        return expired
 
     async def release_expired_claims(self, claim_ttl_minutes: int) -> int:
         if claim_ttl_minutes < 1:

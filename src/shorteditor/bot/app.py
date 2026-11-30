@@ -7,6 +7,7 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -15,6 +16,7 @@ from aiogram.exceptions import AiogramError, TelegramNetworkError
 from aiogram.types import BotCommand
 from pydantic import ValidationError
 
+from shorteditor.bot.expiry import expire_candidates
 from shorteditor.bot.handlers import create_handlers
 from shorteditor.bot.middleware import AdminOnlyMiddleware
 from shorteditor.bot.notifications import TelegramNotifier
@@ -102,6 +104,7 @@ class BotApplication:
         repository = ClipRepository(self.database_path)
 
         self.bot = Bot(settings.telegram_bot_token)
+        bot = self.bot
         self.dispatcher = Dispatcher()
         self.dispatcher.message.middleware(AdminOnlyMiddleware(settings.telegram_admin_id))
         self.dispatcher.callback_query.middleware(AdminOnlyMiddleware(settings.telegram_admin_id))
@@ -149,6 +152,13 @@ class BotApplication:
                 notifier=notifier,
             )
             jobs["disk_check"] = disk_guard.check
+        if "candidate_ttl_scan" not in jobs:
+            jobs["candidate_ttl_scan"] = partial(
+                expire_candidates,
+                repository,
+                bot,
+                config.parser.candidate_ttl_hours,
+            )
 
         scheduled_jobs = _build_scheduler_jobs(
             jobs,

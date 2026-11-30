@@ -60,11 +60,28 @@ async def apply_decision(
 
 
 async def count_statuses(db: aiosqlite.Connection) -> dict[str, int]:
-    cursor = await db.execute("SELECT status, COUNT(*) FROM clips GROUP BY status")
+    cursor = await db.execute(
+        """
+        SELECT status, COUNT(*)
+        FROM clips
+        WHERE NOT (status = ? AND rejection_reason = 'expired')
+        GROUP BY status
+        """,
+        (ClipStatus.REJECTED.value,),
+    )
     rows = await cursor.fetchall()
     counts = {status.value: 0 for status in ClipStatus}
     counts.update({str(status): int(count) for status, count in rows})
     return counts
+
+
+async def count_expired(db: aiosqlite.Connection) -> int:
+    cursor = await db.execute(
+        "SELECT COUNT(*) FROM clips WHERE status = ? AND rejection_reason = 'expired'",
+        (ClipStatus.REJECTED.value,),
+    )
+    row = await cursor.fetchone()
+    return int(row[0]) if row else 0
 
 
 def create_handlers(
@@ -84,6 +101,7 @@ def create_handlers(
     async def status_handler(message: Message) -> None:
         async with aiosqlite.connect(database_path) as db:
             counts = await count_statuses(db)
+            expired = await count_expired(db)
 
         uptime_seconds = max(0, int(time.monotonic() - started_at))
         uptime_hours, remainder = divmod(uptime_seconds, 3600)
@@ -94,6 +112,7 @@ def create_handlers(
             "Клипы:",
         ]
         lines.extend(f"- {status}: {count}" for status, count in counts.items())
+        lines.append(f"- expired (auto): {expired}")
         await message.answer("\n".join(lines))
 
     @router.message(Command("filters"))

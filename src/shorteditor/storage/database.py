@@ -4,7 +4,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 async def initialize_database(database_path: str | Path) -> None:
@@ -37,6 +37,9 @@ async def initialize_database(database_path: str | Path) -> None:
                 views INTEGER,
                 created_at TEXT,
                 sent_to_admin_at TEXT,
+                card_chat_id INTEGER,
+                card_message_id INTEGER,
+                card_caption TEXT,
                 rejection_reason TEXT,
                 attempt_count INTEGER NOT NULL DEFAULT 0,
                 worker_claim TEXT,
@@ -51,6 +54,9 @@ async def initialize_database(database_path: str | Path) -> None:
         columns = {row[1] for row in await existing.fetchall()}
         for name, definition in (
             ("sent_to_admin_at", "TEXT"),
+            ("card_chat_id", "INTEGER"),
+            ("card_message_id", "INTEGER"),
+            ("card_caption", "TEXT"),
             ("rejection_reason", "TEXT"),
             ("worker_claim", "TEXT"),
             ("claimed_at", "TEXT"),
@@ -111,7 +117,7 @@ async def initialize_database(database_path: str | Path) -> None:
         )
         migrations = await db.execute("SELECT MAX(version) FROM schema_migrations")
         current_version = (await migrations.fetchone())[0] or 0
-        if current_version < SCHEMA_VERSION:
+        if current_version < 2:
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS background_job_locks (
@@ -121,6 +127,11 @@ async def initialize_database(database_path: str | Path) -> None:
                 )
                 """
             )
+            await db.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
+                (2,),
+            )
+        if current_version < SCHEMA_VERSION:
             await db.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
                 (SCHEMA_VERSION,),

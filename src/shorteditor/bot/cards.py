@@ -103,12 +103,20 @@ async def send_candidate(
     if await repository.get_status(card.clip_id) != ClipStatus.NEW:
         raise CandidateAlreadySent(f"Candidate {card.clip_id} is not new")
 
+    caption = format_card(card)
     message = await bot.send_photo(
         chat_id=chat_id,
         photo=card.thumbnail_url,
-        caption=format_card(card),
+        caption=caption,
         parse_mode="HTML",
         reply_markup=build_keyboard(card.clip_id),
     )
-    await repository.transition(card.clip_id, ClipStatus.SENT_TO_ADMIN)
+    registered = await repository.mark_sent_to_admin(
+        card.clip_id,
+        chat_id=chat_id,
+        message_id=message.message_id,
+        caption=caption,
+    )
+    if not registered:
+        raise CandidateAlreadySent(f"Candidate {card.clip_id} is no longer new")
     return message.message_id
