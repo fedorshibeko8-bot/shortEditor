@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from shorteditor.core.config import TranscribeConfig
+from shorteditor.core.statuses import ClipStatus
+from shorteditor.pipeline.audio import AudioError, audio_path
+from shorteditor.pipeline.download import SOURCE_FILENAME
+from shorteditor.storage.repository import ClipRepository
+
+FALLBACK_MIN_WORDS = 5
+FALLBACK_MAX_AVG_LOGPROB = -1.0
+FALLBACK_MAX_NO_SPEECH = 0.6
+FALLBACK_MAX_BAD_SEGMENT_RATIO = 0.3
+FALLBACK_MIN_SPEECH_RATIO = 0.3
+
+
+class TranscriptionError(RuntimeError):
+    """Speech could not be recognised or its quality is below the SPEC bar."""
+
+
+@dataclass(frozen=True, slots=True)
+class Word:
+    start: float
+    end: float
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentQuality:
+    start: float
+    end: float
+    avg_logprob: float | None = None
+    no_speech_prob: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Transcription:
+    words: tuple[Word, ...]
+    segments: tuple[SegmentQuality, ...] = ()
+
+
+class TranscriptionProvider(Protocol):
+    """Replaceable ASR backend; a stub replaces faster-whisper in tests."""
+
+    async def transcribe(
+        self,
+        audio: Path,
+        *,
+        model: str,
+        language: str,
+        initial_prompt: str,
+        word_timestamps: bool,
+    ) -> Transcription: ...
+
+
+class AudioExtractor(Protocol):
+    async def extract(self, source: Path, destination: Path) -> Path: ...
+
+
+class FasterWhisperProvider:
+    """faster-whisper backend with lazy model loading and a per-process cache."""
+
+    def __init__(self, config: TranscribeConfig) -> None:
+        self.config = config
+        self._models: dict[str, object] = {}
+
+    def _model(self, name: str) -> object:
+        model = self._models.get(name)
+        if model is None:
+            from faster_whisper import WhisperModel
+
+            model = WhisperModel(
+                name,
+                device=self.config.device,
+                compute_type=self.config.compute_type,
+            )
+            self._models[name] = model
+        return model
+
+    async def transcribe(
+        self,
+        audio: Path,
+        *,
+        model: str,
+        language: str,
+        initial_prompt: str,
+        word_timestamps: bool,
+    ) -> Transcription:
+        return await asyncio.to_thread(
+            self._transcribe,
+            audio,
+            model,
+            language,
+            initial_prompt,
+            word_timestamps,
+        )
+
+    def _transcribe(
+        self,
+        audio: Path,
+        model: str,
+        language: str,
+        initial_prompt: str,
+        word_timestamps: bool,
+    ) -> Transcription:
+        segments, _info = self._model(model).transcribe(  # type: ignore[attr-defined]
+            str(audio),
+            language=language,
+            initial_prompt=initial_prompt or None,
+            word_timestamps=word_timestamps,
+        )
+        words: list[Word] = []
+        quality: list[SegmentQuality] = []
+        for segment in segments:
+            quality.append(
+                SegmentQuality(
+                    start=float(segment.start),
+                    end=float(segment.end),
+                    avg_logprob=_optional_float(segment.avg_logprob),
+                    no_speech_prob=_optional_float(segment.no_speech_prob),
+                )
+            )
+            for word in getattr(segment, "words", None) or ():
+                text = str(word.word).strip()
+                if text:
+                    words.append(Word(float(word.start), float(word.end), text))
+        return Transcription(words=tuple(words), segments=tuple(quality))
+
+
+def _optional_float(value: object) -> float | None:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def wav_duration(audio: Path) -> float:
+    try:
+        with wave.open(str(audio), "rb") as stream:
+            frames = stream.getnframes()
+            rate = stream.getframerate()
+    except (OSError, EOFError, wave.Error) as exc:
+        raise TranscriptionError(f"cannot read WAV {audio}: {exc}") from exc
+    if rate <= 0:
+        raise TranscriptionError(f"WAV {audio} has an invalid sample rate")
+    return frames / rate
+
+
+def speech_duration(words: tuple[Word, ...] | list[Word]) -> float:
+    return sum(max(0.0, word.end - word.start) for word in words)
+
+
+def fallback_reasons(
+    transcription: Transcription,
+    audio_duration: float,
+) -> list[str]:
+    """Reasons to retry with the fallback model, empty when quality is fine."""
+    reasons: list[str] = []
+    words = transcription.words
+    if len(words) < FALLBACK_MIN_WORDS:
+        reasons.append("too_few_words")
+
+    segments = transcription.segments
+    if segments:
+        with_logprob = [s for s in segments if s.avg_logprob is not None]
+        if with_logprob:
+            bad = sum(1 for s in with_logprob if s.avg_logprob < FALLBACK_MAX_AVG_LOGPROB)
+            if bad / len(with_logprob) > FALLBACK_MAX_BAD_SEGMENT_RATIO:
+                reasons.append("low_avg_logprob")
+        with_no_speech = [s for s in segments if s.no_speech_prob is not None]
+        if with_no_speech:
+            silent = sum(1 for s in with_no_speech if s.no_speech_prob > FALLBACK_MAX_NO_SPEECH)
+            if silent / len(with_no_speech) > FALLBACK_MAX_BAD_SEGMENT_RATIO:
+                reasons.append("high_no_speech_prob")
+
+    if audio_duration > 0 and speech_duration(words) < FALLBACK_MIN_SPEECH_RATIO * audio_duration:
+        reasons.append("too_little_speech")
+    return reasons
+
+
+def apply_glossary(words: list[Word], glossary: dict[str, str]) -> list[Word]:
+    """Replace glossary terms in word text without touching timestamps."""
+    if not glossary:
+        return words
+    lookup = {key.casefold(): value for key, value in glossary.items() if key}
+    if not lookup:
+        return words
+    pattern = re.compile(
+        "|".join(re.escape(key) for key in sorted(lookup, key=len, reverse=True)),
+        re.IGNORECASE,
+    )
+
+    def replace(match: re.Match[str]) -> str:
+        return lookup.get(match.group(0).casefold(), match.group(0))
+
+    return [
+        Word(word.start, word.end, pattern.sub(replace, word.text))
+        for word in words
+    ]
+
+
+def words_to_json(words: list[Word]) -> str:
+    return json.dumps(
+        [{"start": word.start, "end": word.end, "text": word.text} for word in words],
+        ensure_ascii=False,
+    )
+
+
+def words_from_json(payload: str) -> list[Word]:
+    try:
+        raw = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise TranscriptionError(f"stored transcript is not valid JSON: {exc}") from exc
+    if not isinstance(raw, list):
+        raise TranscriptionError("stored transcript must be a list of words")
+    words: list[Word] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise TranscriptionError("stored transcript word must be an object")
+        try:
+            words.append(
+                Word(
+                    start=float(item["start"]),
+                    end=float(item["end"]),
+                    text=str(item["text"]),
+                )
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise TranscriptionError(f"stored transcript word is invalid: {exc}") from exc
+    return words
+
+
+def build_provider(config: TranscribeConfig) -> TranscriptionProvider:
+    if config.provider != "faster-whisper":
+        raise ValueError(f"unsupported transcribe provider: {config.provider}")
+    return FasterWhisperProvider(config)
+
+
+class Transcriber:
+    """`transcribe(audio) -> words[]` with one deterministic fallback attempt."""
+
+    def __init__(
+        self,
+        config: TranscribeConfig,
+        *,
+        provider: TranscriptionProvider | None = None,
+    ) -> None:
+        self.config = config
+        self.provider = provider or build_provider(config)
+        self._logger = logging.getLogger(__name__)
+
+    async def transcribe(self, audio: Path) -> list[Word]:
+        started = time.monotonic()
+        duration = wav_duration(audio)
+        transcription = await self._run(audio, self.config.model)
+        reasons = fallback_reasons(transcription, duration)
+        if not reasons:
+            words = apply_glossary(list(transcription.words), self.config.glossary)
+            self._log_success(audio, self.config.model, words, started)
+            return words
+
+        fallback_model = self.config.fallback_model
+        self._logger.warning(
+            "transcribe_fallback",
+            extra={
+                "event": "transcribe_fallback",
+                "stage": "transcribing",
+                "path": str(audio),
+                "from_model": self.config.model,
+                "to_model": fallback_model,
+                "reasons": reasons,
+            },
+        )
+        if fallback_model == self.config.model:
+            raise TranscriptionError(
+                f"transcription quality too low and fallback model is the same: {', '.join(reasons)}"
+            )
+
+        transcription = await self._run(audio, fallback_model)
+        reasons = fallback_reasons(transcription, duration)
+        if reasons:
+            raise TranscriptionError(
+                f"transcription quality too low after fallback: {', '.join(reasons)}"
+            )
+        words = apply_glossary(list(transcription.words), self.config.glossary)
+        self._log_success(audio, fallback_model, words, started)
+        return words
+
+    async def _run(self, audio: Path, model: str) -> Transcription:
+        try:
+            return await self.provider.transcribe(
+                audio,
+                model=model,
+                language=self.config.language,
+                initial_prompt=self.config.initial_prompt,
+                word_timestamps=self.config.word_timestamps,
+            )
+        except TranscriptionError:
+            raise
+        except Exception as exc:
+            raise TranscriptionError(
+                f"{model} failed on {audio.name}: {str(exc) or exc.__class__.__name__}"
+            ) from exc
+
+    def _log_success(
+        self,
+        audio: Path,
+        model: str,
+        words: list[Word],
+        started: float,
+    ) -> None:
+        self._logger.info(
+            "transcribe_succeeded",
+            extra={
+                "event": "transcribe_succeeded",
+                "stage": "transcribing",
+                "path": str(audio),
+                "model": model,
+                "words": len(words),
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            },
+        )
+
+
+class TranscribeStep:
+    """Worker step: `transcribing` -> audio + ASR -> stored transcript -> `rendering`."""
+
+    def __init__(
+        self,
+        repository: ClipRepository,
+        extractor: AudioExtractor,
+        transcriber: Transcriber,
+        *,
+        audio_directory: str | Path,
+        downloads_directory: str | Path,
+    ) -> None:
+        self.repository = repository
+        self.extractor = extractor
+        self.transcriber = transcriber
+        self.audio_directory = Path(audio_directory)
+        self.downloads_directory = Path(downloads_directory)
+        self._logger = logging.getLogger(__name__)
+
+    async def __call__(self, clip_id: str) -> None:
+        started = time.monotonic()
+        clip = await self.repository.get_clip(clip_id)
+        if clip is None:
+            raise TranscriptionError(f"clip {clip_id} not found")
+        if clip.status is not ClipStatus.TRANSCRIBING:
+            raise TranscriptionError(
+                f"clip {clip_id} is in {clip.status.value}, expected transcribing"
+            )
+
+        stored = await self.repository.load_transcript(clip_id)
+        if stored is not None:
+            words = words_from_json(stored)
+            self._log(clip_id, "transcribe_reused", started, words=len(words))
+        else:
+            audio = await self._ensure_audio(clip_id)
+            words = await self.transcriber.transcribe(audio)
+            await self.repository.save_transcript(clip_id, words_to_json(words))
+            self._log(clip_id, "transcribe_stored", started, words=len(words))
+
+        await self.repository.transition(clip_id, ClipStatus.RENDERING)
+
+    async def _ensure_audio(self, clip_id: str) -> Path:
+        destination = audio_path(self.audio_directory, clip_id)
+        if destination.is_file() and destination.stat().st_size > 44:
+            return destination
+        source = self.downloads_directory / clip_id / SOURCE_FILENAME
+        if not source.is_file():
+            raise AudioError(f"source video is missing for clip {clip_id}")
+        return await self.extractor.extract(source, destination)
+
+    def _log(self, clip_id: str, event: str, started: float, **extra: object) -> None:
+        self._logger.info(
+            event,
+            extra={
+                "event": event,
+                "clip_id": clip_id,
+                "stage": "transcribing",
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                **extra,
+            },
+        )

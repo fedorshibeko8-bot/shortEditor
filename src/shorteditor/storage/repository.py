@@ -102,6 +102,32 @@ class ClipRepository:
             channel_login=row[5],
         )
 
+    async def save_transcript(self, clip_id: str, payload: str) -> bool:
+        """Persist a finished transcript so a rerun does not repeat ASR."""
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                """
+                UPDATE clips
+                SET transcript_json = ?,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE clip_id = ?
+                """,
+                (payload, clip_id),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def load_transcript(self, clip_id: str) -> str | None:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                "SELECT transcript_json FROM clips WHERE clip_id = ?",
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+        if row is None or row[0] is None:
+            return None
+        return str(row[0])
+
     async def get_status(self, clip_id: str) -> ClipStatus | None:
         async with aiosqlite.connect(self.database_path) as db:
             cursor = await db.execute(
