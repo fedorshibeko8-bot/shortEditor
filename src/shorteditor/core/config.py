@@ -64,6 +64,16 @@ class QueueConfig(BaseModel):
     poll_interval_seconds: int = Field(default=5, ge=1)
 
 
+class DownloadConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    directory: str = "data/downloads"
+    timeout_seconds: float = Field(default=300, ge=10)
+    yt_dlp_binary: str = "yt-dlp"
+    ffprobe_binary: str = "ffprobe"
+    ffprobe_timeout_seconds: float = Field(default=30, ge=1)
+
+
 class LlmNormalizeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -179,6 +189,7 @@ class AppConfig(BaseModel):
 
     parser: ParserConfig = Field(default_factory=ParserConfig)
     queue: QueueConfig = Field(default_factory=QueueConfig)
+    download: DownloadConfig = Field(default_factory=DownloadConfig)
     transcribe: TranscribeConfig = Field(default_factory=TranscribeConfig)
     subtitles: SubtitlesConfig = Field(default_factory=SubtitlesConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)

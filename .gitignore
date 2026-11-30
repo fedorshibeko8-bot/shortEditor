@@ -48,3 +48,6 @@ models/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# pytest temp dirs (Windows local runs)
+pytest-of-*/

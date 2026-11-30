@@ -31,6 +31,7 @@ from shorteditor.core.scheduler import (
 )
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.core.worker import StepHandler, Worker
+from shorteditor.pipeline.download import DownloadStep, FfprobeProbe, YtDlpFetcher
 from shorteditor.storage.database import initialize_database
 from shorteditor.storage.repository import ClipRepository
 
@@ -83,6 +84,19 @@ class BotApplication:
         self.config_manager: ConfigManager | None = None
         self._stopping = asyncio.Event()
 
+    def _pipeline_handlers(
+        self,
+        repository: ClipRepository,
+        config: AppConfig,
+    ) -> dict[ClipStatus, StepHandler]:
+        download = DownloadStep(
+            repository,
+            YtDlpFetcher(config.download),
+            FfprobeProbe(config.download),
+            config.download,
+        )
+        return {ClipStatus.APPROVED: download, ClipStatus.DOWNLOADING: download}
+
     async def start(self) -> None:
         self.started_at = time.monotonic()
         settings = load_settings()
@@ -131,17 +145,19 @@ class BotApplication:
 
         notifier = TelegramNotifier(self.bot, settings.telegram_admin_id)
 
+        handlers: dict[ClipStatus, StepHandler] = self._pipeline_handlers(repository, config)
         if self.worker_handlers:
-            self.worker = Worker(
-                repository=ClipRepository(self.database_path),
-                statuses=tuple(self.worker_handlers),
-                handlers=self.worker_handlers,
-                poll_interval_seconds=config.queue.poll_interval_seconds,
-                claim_ttl_minutes=config.queue.claim_ttl_minutes,
-                max_attempts=config.queue.max_attempts,
-                notifier=notifier,
-            )
-            self.worker_task = asyncio.create_task(self.worker.run(), name="clip-worker")
+            handlers.update(self.worker_handlers)
+        self.worker = Worker(
+            repository=ClipRepository(self.database_path),
+            statuses=tuple(handlers),
+            handlers=handlers,
+            poll_interval_seconds=config.queue.poll_interval_seconds,
+            claim_ttl_minutes=config.queue.claim_ttl_minutes,
+            max_attempts=config.queue.max_attempts,
+            notifier=notifier,
+        )
+        self.worker_task = asyncio.create_task(self.worker.run(), name="clip-worker")
 
         jobs = dict(self.scheduler_jobs)
         if "disk_check" not in jobs:
