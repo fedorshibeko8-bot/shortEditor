@@ -96,6 +96,8 @@ class TranscribeConfig(BaseModel):
     fallback_model: str = "large-v3"
     language: str = "ru"
     word_timestamps: bool = True
+    device: str = "cpu"
+    compute_type: str = "int8"
     initial_prompt: str = ""
     glossary: dict[str, str] = Field(default_factory=dict)
     llm_normalize: LlmNormalizeConfig = Field(default_factory=lambda: LlmNormalizeConfig())

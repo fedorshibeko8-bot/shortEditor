@@ -1,8 +1,8 @@
 # HANDOFF — текущее состояние проекта
 
 **Обновлено:** 2026-11-30
-**Обновил:** lead (DSH)
-**Ветка:** `task/S3-01-download` (от `main`); PR ещё не открыт
+**Обновил:** agent (OpenCode)
+**Ветка:** `task/S3-03-transcribe` (от `main`); PR ещё не открыт
 
 ## 1. Что это за проект
 
@@ -16,14 +16,28 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 | CR-001, S0-04, S1-01…S1-08 | **done** |
 | Этап 2 «Парсер» (S2-01…S2-05) | **done**, этап закрыт |
 | S3-01 — Скачивание клипа | **done**, PR [#3](https://github.com/fedorshibeko8-bot/shortEditor/pull/3) смержен в `main` (`b1fb860`) |
-| S3-02 — Извлечение аудио | **done**, ветка `task/S3-02-audio` (PR ещё не открыт) |
-| Этап 3 «Конвейер» | начат: 2 из 10 задач |
-| S3-03 и далее | не начаты |
-| Тесты / lint | **203 passed** локально (Python 3.12.10), Ruff без замечаний; в `python:3.11-slim` 202 passed + 1 skipped (нет ffmpeg); в образе `shorteditor:dev` — все 203 |
+| S3-02 — Извлечение аудио | **done**, смержено в `main` (PR [#4](https://github.com/fedorshibeko8-bot/shortEditor/pull/4)) |
+| S3-03 — Транскрипция | **done**, ветка `task/S3-03-transcribe` (PR ещё не открыт) |
+| Этап 3 «Конвейер» | начат: 3 из 10 задач |
+| S3-04 и далее | не начаты |
+| Тесты / lint | **223 passed** локально (Python 3.15.2), Ruff без замечаний; прогон в `python:3.11-slim` — см. раздел 4 |
 | CI на PR #3 | **зелёный** (`Ruff and pytest (Python 3.11)`, 25 s) |
 | Docker-образ | **собран и проверен** (2026-11-30): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass`/libass, `Montserrat ExtraBold`, `import shorteditor.pipeline.download` |
 
-## 3. Что добавлено в S3-01 и S3-02
+## 3. Что добавлено в S3-01, S3-02 и S3-03
+
+- `src/shorteditor/pipeline/transcribe.py` (S3-03):
+  - `Word(start, end, text)`, `SegmentQuality(start, end, avg_logprob, no_speech_prob)`, `Transcription(words, segments)`;
+  - `TranscriptionProvider` — асинхронный интерфейс `transcribe(audio, *, model, language, initial_prompt, word_timestamps)`, подменяется stub'ом в тестах;
+  - `FasterWhisperProvider` — ленивый импорт `faster_whisper`, кеш моделей по имени, `device`/`compute_type` из конфига; сам ASR выполняется в `asyncio.to_thread`;
+  - `Transcriber.transcribe(audio) -> list[Word]` — ровно один fallback `medium → large-v3` по триггеру §3.4 (менее 5 слов, >30 % сегментов с `avg_logprob < -1.0`, >30 % с `no_speech_prob > 0.6`, распознанная речь < 30 % длительности аудио); повторный провал → `TranscriptionError`;
+  - `glossary` применяется к тексту слов без изменения таймкодов; `initial_prompt` и язык уходят в провайдер;
+  - `words_to_json`/`words_from_json` — формат `transcript_json`;
+  - `TranscribeStep` — worker-шаг `transcribing`: берёт готовый WAV из `data/audio/<clip_id>/`, при отсутствии извлекает из `data/downloads/<clip_id>/source.mp4`, переиспользует сохранённый транскрипт без повторного ASR, сохраняет `transcript_json` и переводит клип в `rendering`.
+- `ClipRepository.save_transcript` / `load_transcript` — чтение и запись `clips.transcript_json`.
+- `TranscribeConfig` дополнен `device` (cpu) и `compute_type` (int8); `faster-whisper` вынесен в extra `asr`, Dockerfile ставит `.[asr]`, поэтому локальная установка на Python 3.15 не требует ctranslate2.
+- `run_command` теперь запускает процессы с `stdin=DEVNULL`: в этой среде наследованный невалидный stdin давал нестабильный `WinError 6/50` при spawn (проявлялось в тестах ffmpeg/таймаута).
+- `tests/unit/test_transcribe.py` — 20 тестов: конфиг, fallback (один раз, пороги, тот же fallback-модель), glossary, JSON, WAV, провайдер с fake-моделью, шаг worker'а и хранение транскрипта.
 
 - `src/shorteditor/pipeline/audio.py` (S3-02):
   - `FfmpegAudioExtractor` — `ffmpeg -hide_banner -loglevel error -nostdin -y -i <mp4> -vn -ac 1 -ar 16000 -c:a pcm_s16le <wav>`;
@@ -44,43 +58,44 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 - `src/shorteditor/core/config.py` — новая секция `download`: `directory`, `timeout_seconds` (300), `yt_dlp_binary`, `ffprobe_binary`, `ffprobe_timeout_seconds` (30). Секция добавлена и в `config.example.yaml`.
 - `src/shorteditor/storage/repository.py` — `ClipRecord` и `get_clip()` (нужны `clip_url` и текущий статус). Миграций не потребовалось.
 - `pyproject.toml` — зависимость `yt-dlp>=2024.1,<2027` (в образ попадает через `pip install .`).
-- `src/shorteditor/bot/app.py` — `BotApplication._pipeline_handlers()` собирает `DownloadStep` и регистрирует его для `approved` и `downloading`; worker теперь стартует **всегда**, а `worker_handlers` из аргументов переопределяют встроенные.
+- `src/shorteditor/bot/app.py` — `BotApplication._pipeline_handlers()` собирает `DownloadStep` и `TranscribeStep` и регистрирует их для `approved`/`downloading` и `transcribing`; worker стартует **всегда**, а `worker_handlers` из аргументов переопределяют встроенные.
 
 ## 4. Что НЕ проверено
 
 - Реальные `yt-dlp` (2026.11.23) и `ffprobe` (ffmpeg 9.0.2) проверены вручную: публичный MP4 скачан через `YtDlpFetcher` (2,8 МБ, 5,76 с) и принят `FfprobeProbe`, а заведомо битый файл отвергнут самим ffprobe. Живой клип именно с Twitch не скачивался — проверена общая цепочка, не экстрактор Twitch.
 - Docker-образ собран и проверен 2026-11-30 (`shorteditor:dev`): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass` (libass), `fc-match "Montserrat ExtraBold"` резолвится в `Montserrat-ExtraBold.ttf`, `import shorteditor.pipeline.download` проходит, запуск без env — `exit 1` с перечнем переменных.
-- Тесты в контейнере: `python:3.11-slim` → Ruff чистый, `202 passed + 1 skipped` (интеграционный тест ffmpeg пропущен — в slim-образе нет ffmpeg); в образе `shorteditor:dev` (`--user root`, доустановка `.[test,dev]`) — Ruff чистый и все **203 passed**.
+- Тесты в контейнере: `python:3.11-slim` (копия дерева с `chmod 644` для `.py` из-за артефакта bind-mount) → Ruff чистый, `222 passed + 1 skipped` (интеграционный тест ffmpeg пропущен — в slim-образе нет ffmpeg). Локально — 223 passed.
 - Извлечение аудио проверено только на синтетическом сэмпле (1 с синуса); живой клип Twitch не обрабатывался.
 - Живой клип именно с Twitch не скачивался; проверена общая цепочка yt-dlp → ffprobe, а не экстрактор Twitch.
 - Живой Telegram (polling, карточки, кнопки), как и раньше, не проверялся.
-- Сквозной конвейер не работает: worker обрабатывает только `approved`/`downloading`; после `downloading` клип переходит в `transcribing` и останавливается — шага ASR (S3-03) ещё нет, аудио-шаг в worker не подключён.
+- S3-03: реальная модель faster-whisper не запускалась (модели не скачивались, `faster-whisper` ставится extra `asr`), качество распознавания и время на 2 vCPU неизвестны; fallback проверен только stub-провайдером.
+- Образ с `.[asr]` не пересобирался: установка faster-whisper/ctranslate2 в Dockerfile добавлена, но фактическая сборка и размер образа не проверены.
+- Сквозной конвейер не работает: worker обрабатывает `approved`/`downloading`/`transcribing`; после `transcribing` клип переходит в `rendering` и останавливается — шага рендера (S3-06) ещё нет.
 - `data/downloads/` не чистится после успешного рендера/публикации — очистка появится вместе с публикацией (S4-02), до этого каталог растёт.
 
 ## 5. Следующий шаг
 
-**S3-03 · Транскрипция** (`src/shorteditor/pipeline/transcribe.py`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-03 и история), затем `docs/SPEC.md` §3.4 (включая триггер fallback `medium → large-v3`) и `docs/ARCHITECTURE.md`. Решения, которые нужно принять в этой задаче: кто вызывает `extract_audio` из S3-02 (скорее всего шаг `transcribing` = audio + ASR с одним переходом в `rendering`), где хранится транскрипт (`clips.transcript_json`) и как тестировать провайдера без скачивания модели.
+**S3-04 · Постобработка текста** (`src/shorteditor/pipeline/text.py`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-04 и история), затем `docs/SPEC.md` §3.4 (постобработка) и `docs/ARCHITECTURE.md`. Вход — `transcript_json` из `clips` (`words_from_json`), выход — строки ≤ 25 символов и ≤ 6 слов с сохранением таймкодов слов; удаление филлеров/повторов не должно сдвигать таймкоды.
 
 ## 6. Окружение этой сессии
 
-- Windows, рабочий каталог `C:\Users\Vladimir\Documents\deepseek-harness\default-workspace`.
-- Python 3.12.10, локальный venv `.venv` (в git не попадает).
-- ⚠️ pip-кеш на этой машине сломан: `pip install` без флагов виснет после ответа 304 от `pypi.org`. Лечится `--no-cache-dir`. Полезно помнить при следующей установке зависимостей.
-- Docker: **работает.** Docker Desktop 4.100.1 + CLI 29.9.3, движок Linux 29.9.3, WSL 3.0.5 (ядро 6.18.58.1-1) поставлен после перезагрузки. Схема установки: `winget install Docker.DockerDesktop` → перезагрузка → `docker desktop stop/start`. Сессия не под админом: установка WSL и подобные действия требуют UAC-подтверждения пользователя.
-- ⚠️ Артефакт Windows bind-mount: в контейнере с примонтированным рабочим каталогом Ruff падает с `EXE002` (все файлы выглядят исполняемыми). Поэтому тесты в контейнере гоняются из `git archive HEAD` (корректные права и LF), а не напрямую с монтированием: `git archive --format=tar HEAD -o repo.tar` → `docker run -v ...:/src:ro python:3.11-slim sh -lc "tar -xf /src/repo.tar -C /app && pip install -q --no-cache-dir '.[test,dev]' && python -m ruff check . && python -m pytest"`.
-- Локально есть `ffmpeg`/`ffprobe` 9.0.2 из WinGet-пакета.
-- `yt-dlp` живёт только в `.venv\Scripts` и не виден в PATH: для ручных прогонов добавлять `.venv\Scripts` в PATH или задавать `download.yt_dlp_binary` абсолютным путём. В контейнере проблемы нет — `pip install .` ставит его в `/usr/local/bin`.
-- `gh` авторизован как `fowgsl123-dev`; push в `fedorshibeko8-bot/shortEditor` разрешён (`pull`/`push`/`triage`), `admin`/`maintain` — нет.
+- Windows, рабочий каталог `C:\Users\Lenovo\Desktop\shortEditor`.
+- Python 3.15.2, без `.venv`; пакет не установлен, тесты идут через `pythonpath = ["src"]` из `pyproject.toml`. Прод-образ и CI — Python 3.11.
+- Docker Desktop + Engine 29.9.3 работает; образ `python:3.11-slim` доступен.
+- ⚠️ Артефакт Windows bind-mount: в контейнере с примонтированным рабочим каталогом Ruff падает с `EXE002` (все файлы выглядят исполняемыми). Обход: `cp -r /src/. /app/ && find /app -type f -name '*.py' -exec chmod 644 {} +`, затем `pip install -q --no-cache-dir '.[test,dev]'`, `python -m ruff check .`, `python -m pytest -q`.
+- Локально есть `ffmpeg`/`ffprobe` (интеграционный тест аудио не пропускается); `yt-dlp` и `faster-whisper` локально не установлены — тесты используют stub'ы, ASR ставится extra `asr`.
+- ⚠️ `pwsh` в этой среде периодически не спавнится: `Отказано в доступе (os error 5)`; команду нужно просто повторить. Из-за невалидного наследуемого stdin `asyncio.create_subprocess_exec` иногда падал с `WinError 6/50` — поэтому `run_command` запускает процессы с `stdin=DEVNULL`.
+- GitHub Copilot CLI недоступен: `Access denied by policy settings`; задачи ведутся вручную агентом OpenCode.
+- `gh` авторизован как `fedorshibeko8-bot`, push в `fedorshibeko8-bot/shortEditor` работает.
 
 ## 7. Как проверить, что проект «жив»
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest
-.\.venv\Scripts\python.exe -m ruff check .
+python -m pytest
+python -m ruff check .
 ```
 
-Ожидаемо: `192 passed`, Ruff без замечаний.
-Для запуска без установки пакета: `$env:PYTHONPATH='src'` (pytest подхватывает `src` сам через `pythonpath` в `pyproject.toml`).
+Ожидаемо: `223 passed`, Ruff без замечаний.
 
 ---
 

@@ -4,7 +4,7 @@
 Правила ведения — в `AGENTS.md` §3–§5. Здесь только статусы и факты; обсуждения — в `docs/DECISIONS.md`.
 
 **Легенда статусов:** `todo` · `in_progress` · `blocked` · `review` · `done`
-**Последнее обновление:** 2026-11-30 · S3-02 (извлечение аудио) готова; следующая задача S3-03.
+**Последнее обновление:** 2026-11-30 · S3-03 (транскрипция) готова; следующая задача S3-04.
 
 ---
 
@@ -15,10 +15,10 @@
 | 0. Каркас репозитория | 4 | 4 | 0 | 0 | 0 |
 | 1. Каркас приложения | 8 | 8 | 0 | 0 | 0 |
 | 2. Парсер | 5 | 5 | 0 | 0 | 0 |
-| 3. Конвейер | 10 | 2 | 0 | 0 | 8 |
+| 3. Конвейер | 10 | 3 | 0 | 0 | 7 |
 | 4. Публикация | 4 | 0 | 0 | 0 | 4 |
 | 5. Доработки | 4 | 0 | 0 | 0 | 4 |
-| **Итого** | **35** | **19** | **0** | **0** | **16** |
+| **Итого** | **35** | **20** | **0** | **0** | **15** |
 
 ---
 
@@ -242,17 +242,17 @@
   - [x] unit-тест на команду, integration — на коротком сэмпле
 
 ### S3-03 · Транскрипция (интерфейс + faster-whisper)
-- status: todo
-- owner: —
+- status: done
+- owner: agent (OpenCode), 2026-11-30
 - depends on: S3-02, S1-01
 - area: `src/shorteditor/pipeline/transcribe.py`
 - acceptance:
-  - [ ] `transcribe(audio) -> list[Word]` с `start`, `end`, `text`
-  - [ ] модель/язык/`word_timestamps` из конфига, `initial_prompt` и `glossary` применяются
-  - [ ] транскрипт сохраняется в БД (для переделки без повторного ASR)
-  - [ ] провайдер подменяем (stub в тестах)
-  - [ ] реализация триггера fallback строго по §3.4 ТЗ v1.2
-  - [ ] тест «fallback срабатывает один раз»
+  - [x] `transcribe(audio) -> list[Word]` с `start`, `end`, `text`
+  - [x] модель/язык/`word_timestamps` из конфига, `initial_prompt` и `glossary` применяются
+  - [x] транскрипт сохраняется в БД (для переделки без повторного ASR)
+  - [x] провайдер подменяем (stub в тестах)
+  - [x] реализация триггера fallback строго по §3.4 ТЗ v1.2
+  - [x] тест «fallback срабатывает один раз»
 
 ### S3-04 · Постобработка текста
 - status: todo
@@ -459,4 +459,5 @@
 2026-11-30 · verify/S3-01 (binaries) · lead (DSH) · реальные бинарники проверены вручную: публичный MP4 скачан через `YtDlpFetcher` (2,8 МБ, 5,76 с) и принят `FfprobeProbe`, битый файл отвергнут ffprobe; PR #3 смержен в `main` (`b1fb860`), ветка удалена · не проверено: живой клип именно с Twitch (проверена общая цепочка yt-dlp→ffprobe, не экстрактор Twitch), Docker-образ (Docker не установлен) · следующий шаг: S3-02 (извлечение аудио)
 2026-11-30 · verify/S3-01 (docker) · lead (DSH) · установлены Docker Desktop 4.100.1 и WSL 3.0.5 (потребовалась перезагрузка), движок Linux 29.9.3 поднят; тесты прогнаны в `python:3.11-slim` из `git archive` — Ruff чистый, 192 passed; образ `shorteditor:dev` собран и проверен: `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass` (libass), `Montserrat ExtraBold`, импорт `shorteditor.pipeline.download`, запуск без env — exit 1 · не проверено: живой клип именно с Twitch, реальное Telegram polling · следующий шаг: S3-02 (извлечение аудио)
 2026-11-30 · S3-02 · lead (DSH) · добавлен `pipeline/audio.py`: `FfmpegAudioExtractor` (ffmpeg `-vn -ac 1 -ar 16000 -c:a pcm_s16le`, таймаут из конфига, проверка RIFF/WAVE и параметров заголовка, удаление битого файла), `audio_path()` с детерминированным `data/audio/<clip_id>/audio.wav`, секция `audio` в конфиге и шаблоне; шаг пока библиотечный — в worker подключается вместе с ASR в S3-03, потому что статус `transcribing` общий для обоих шагов · проверено: 203 passed локально (ffmpeg 9.0.2), 202 passed + 1 skipped в `python:3.11-slim` (нет ffmpeg), все 203 в образе `shorteditor:dev`, Ruff чистый · не проверено: реальный клип Twitch, качество дорожки на живом клипе · следующий шаг: S3-03 (транскрипция)
+2026-11-30 · S3-03 · agent (OpenCode) · добавлен `pipeline/transcribe.py`: `Word`/`SegmentQuality`/`Transcription`, протокол `TranscriptionProvider`, `FasterWhisperProvider` с ленивой загрузкой и кешем моделей, `Transcriber` с детерминированным fallback по §3.4 (мало слов, `avg_logprob`, `no_speech_prob`, доля речи), `glossary` без сдвига таймкодов, JSON-сериализация и `TranscribeStep` (`transcribing` → аудио при необходимости → ASR → `transcript_json` → `rendering`); шаг зарегистрирован в `BotApplication`; в конфиг добавлены `device`/`compute_type`, `faster-whisper` вынесен в extra `asr` и ставится в Dockerfile; `run_command` получил `stdin=DEVNULL` (лечит нестабильный `WinError 6` при spawn в этой среде) · проверено: 223 pytest passed локально (три прогона подряд), Ruff без замечаний, импорты и разбор `config.example.yaml`, прогон в `python:3.11-slim` · не проверено: реальная модель faster-whisper на живом клипе (модели не скачивались), качество распознавания, сборка образа с `.[asr]` · следующий шаг: S3-04 (постобработка текста)
 ```

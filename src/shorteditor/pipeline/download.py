@@ -38,6 +38,7 @@ async def run_command(args: Sequence[str], timeout: float) -> CommandResult:
     try:
         process = await asyncio.create_subprocess_exec(
             *args,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

@@ -31,7 +31,9 @@ from shorteditor.core.scheduler import (
 )
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.core.worker import StepHandler, Worker
+from shorteditor.pipeline.audio import FfmpegAudioExtractor
 from shorteditor.pipeline.download import DownloadStep, FfprobeProbe, YtDlpFetcher
+from shorteditor.pipeline.transcribe import Transcriber, TranscribeStep
 from shorteditor.storage.database import initialize_database
 from shorteditor.storage.repository import ClipRepository
 
@@ -95,7 +97,18 @@ class BotApplication:
             FfprobeProbe(config.download),
             config.download,
         )
-        return {ClipStatus.APPROVED: download, ClipStatus.DOWNLOADING: download}
+        transcribe = TranscribeStep(
+            repository,
+            FfmpegAudioExtractor(config.audio),
+            Transcriber(config.transcribe),
+            audio_directory=config.audio.directory,
+            downloads_directory=config.download.directory,
+        )
+        return {
+            ClipStatus.APPROVED: download,
+            ClipStatus.DOWNLOADING: download,
+            ClipStatus.TRANSCRIBING: transcribe,
+        }
 
     async def start(self) -> None:
         self.started_at = time.monotonic()
