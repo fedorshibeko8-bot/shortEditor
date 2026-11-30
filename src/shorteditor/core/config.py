@@ -124,6 +124,7 @@ class SubtitlesConfig(BaseModel):
     font_fallback: str = "Inter Black"
     font_size: int = 68
     primary_color: str = "&H00FFFFFF"
+    karaoke_highlight_color: str = ""
     outline_color: str = "&H00000000"
     outline_px: int = 5
     shadow_px: int = 0
