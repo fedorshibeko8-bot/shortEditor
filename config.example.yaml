@@ -33,6 +33,11 @@ download:
   ffprobe_binary: ffprobe
   ffprobe_timeout_seconds: 30 # проверка валидности скачанного MP4
 
+audio:
+  directory: data/audio      # <directory>/<clip_id>/audio.wav
+  ffmpeg_binary: ffmpeg
+  timeout_seconds: 120       # извлечение дорожки из клипа ≤ 60 сек
+
 transcribe:
   provider: faster-whisper   # интерфейс transcribe(audio) -> words[]; альтернатива: groq
   model: medium              # fallback: large-v3
