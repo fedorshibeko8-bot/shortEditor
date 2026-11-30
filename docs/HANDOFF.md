@@ -1,8 +1,8 @@
 # HANDOFF — текущее состояние проекта
 
 **Обновлено:** 2026-11-30
-**Обновил:** agent (OpenCode)
-**Ветка:** `main` (= `origin/main`); ветка `task/S2-05-candidate-ttl` смержена
+**Обновил:** lead (DSH)
+**Ветка:** `task/S3-01-download` (от `main`); PR ещё не открыт
 
 ## 1. Что это за проект
 
@@ -13,106 +13,59 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 
 | Задача/компонент | Состояние |
 |---|---|
-| CR-001, S0-04, S1-01, S1-02 | **done** |
-| S1-03 — Docker-образ и compose | **done**, собрано и проверено |
-| S1-04 — Скелет бота | **done**, проверено локально и в контейнере |
-| S1-05 — Worker-loop и очередь из БД | **done**, смержено и проверено |
-| S1-08 — Планировщик фоновых задач | **done**, смержено и проверено |
-| S1-06 — Логирование и диск-гард | **done**, смержено и проверено |
-| S1-07 — CI: линт и тесты | **done**, workflow добавлен, локально и на Python 3.11 проверен |
-| S2-01 — Клиент Twitch Helix | **done**, смержено и проверено |
-| S2-02 — Фильтры и дедупликация | **done**, смержено и проверено |
-| S2-03 — карточка кандидата в TG | **done**, смержено и проверено |
-| S2-04 — редактирование фильтров из TG | **done**, смержено и проверено |
-| S2-05 — TTL карточек модерации | **done**, смержено и проверено |
-| Этап 2 «Парсер» | закрыт полностью |
-| S3-01 и далее | не начаты |
-| Тесты / lint | 174 passed; Ruff без замечаний |
+| CR-001, S0-04, S1-01…S1-08 | **done** |
+| Этап 2 «Парсер» (S2-01…S2-05) | **done**, этап закрыт |
+| S3-01 — Скачивание клипа | **done**, локально проверено; PR [#3](https://github.com/fedorshibeko8-bot/shortEditor/pull/3) открыт |
+| Этап 3 «Конвейер» | начат: 1 из 10 задач |
+| S3-02 и далее | не начаты |
+| Тесты / lint | **192 passed** (Python 3.12.10), Ruff без замечаний |
+| CI на PR #3 | **зелёный** (`Ruff and pytest (Python 3.11)`, 25 s) |
 
-S2-04: `ConfigManager` поддерживает `load_or_defaults()`, overlay `data/parser_overrides.yaml` и атомарный `update_parser()` с валидацией `ParserConfig`; `bot/filters.py` обрабатывает разрешённые фильтры и `/filters set`; обработчик и `BotApplication` используют manager. Unit-тесты — в `tests/unit/test_config.py` и `tests/unit/test_bot_filters.py`. Проверки: 164 passed локально и в `python:3.11-slim`, Ruff чистый, импорты без сети.
+## 3. Что добавлено в S3-01
 
-S2-05: миграция БД v3 добавляет `card_chat_id`, `card_message_id`, `card_caption`; `ClipRepository.mark_sent_to_admin` атомарно привязывает карточку к клипу, `expire_candidates` переводит просроченные `sent_to_admin` в `rejected` с причиной `expired`. `bot/expiry.py` редактирует карточки (подпись + «⏳ Просрочено», кнопки убираются); ошибка Telegram логируется и не откатывает статус. Job `candidate_ttl_scan` регистрируется приложением с TTL из `parser.candidate_ttl_hours`. `/status` считает `rejected` без `expired` и показывает `expired (auto)` отдельной строкой. Проверки: 174 passed локально и в `python:3.11-slim`, Ruff чистый, импорты без сети.
+- `src/shorteditor/pipeline/download.py`:
+  - `ClipFetcher` / `VideoProbe` — Protocol-интерфейсы, чтобы подменять внешние бинарники заглушками;
+  - `YtDlpFetcher` — `yt-dlp --no-playlist --no-progress --no-part --no-warnings -f "best[ext=mp4]/best" -o <path> <url>`; ненулевой код возврата или отсутствие файла → `DownloadError` с хвостом stderr;
+  - `FfprobeProbe` — один вызов `ffprobe` в JSON-режиме: требует непустой список видео-потоков и положительную `format.duration`;
+  - `run_command` — `asyncio.create_subprocess_exec` + `wait_for`, по таймауту процесс убивается, наружу уходит `DownloadError`;
+  - `DownloadStep` — шаг worker'а: `approved` → `downloading`, загрузка (или повторное использование уже валидного файла при возобновлении), `downloading` → `transcribing`.
+- Рабочий каталог — `data/downloads/<clip_id>/source.mp4`; при **любой** ошибке каталог клипа удаляется целиком, чтобы следующая попытка начиналась с чистого листа.
+- Ретраи не дублируются внутри шага: их считает worker (`attempt_count`, `queue.max_attempts` = 3), а шаг восстанавливается из статуса `downloading`. Терминальный `failed` и уведомление админу — как раньше, в `core/worker.py`.
+- `src/shorteditor/core/config.py` — новая секция `download`: `directory`, `timeout_seconds` (300), `yt_dlp_binary`, `ffprobe_binary`, `ffprobe_timeout_seconds` (30). Секция добавлена и в `config.example.yaml`.
+- `src/shorteditor/storage/repository.py` — `ClipRecord` и `get_clip()` (нужны `clip_url` и текущий статус). Миграций не потребовалось.
+- `pyproject.toml` — зависимость `yt-dlp>=2024.1,<2027` (в образ попадает через `pip install .`).
+- `src/shorteditor/bot/app.py` — `BotApplication._pipeline_handlers()` собирает `DownloadStep` и регистрирует его для `approved` и `downloading`; worker теперь стартует **всегда**, а `worker_handlers` из аргументов переопределяют встроенные.
 
-Worker забирает только переданные ему статусы и обработчики; до появления реальных шагов конвейера он не запускается в приложении. Захват и увеличение `attempt_count` атомарны в `BEGIN IMMEDIATE`; TTL 15 минут очищается при старте и опросе очереди. Ошибки повторяются до `queue.max_attempts`, затем фиксируются как `failed` вместе с событием и одним уведомлением через интерфейс notifier.
+## 4. Что НЕ проверено
 
-S1-08 добавляет `core/scheduler.py`: asyncio-задачи с интервалом или ежедневным временем в `settings.tz`, SQLite lease-lock с expiry и heartbeat, структурные логи и одно уведомление при ошибке job.
+- Реальный вызов `yt-dlp` и `ffprobe`: в unit-тестах оба бинарника заменены заглушками. Живая загрузка клипа с Twitch не выполнялась.
+- Docker-образ не пересобирался: **Docker в этой среде недоступен** (`docker` не найден). Наличие `yt-dlp` в образе и `ffprobe` из пакета `ffmpeg` не подтверждено на практике.
+- Локально прогонялся только Python 3.12.10; на GitHub CI тот же набор прошёл на Python 3.11 (`Ruff and pytest (Python 3.11)`, 25 s).
+- Живой Telegram (polling, карточки, кнопки), как и раньше, не проверялся.
+- Сквозной конвейер не работает: после `transcribing` клип останавливается — шага S3-02 ещё нет, worker обрабатывает только `approved`/`downloading`.
+- `data/downloads/` не чистится после успешного рендера/публикации — очистка появится вместе с публикацией (S4-02), до этого каталог растёт.
 
-S1-06 добавляет два модуля ядра:
+## 5. Следующий шаг
 
-- `core/logging.py` — `JsonFormatter` (обязательные `event`, `timestamp`, `level` плюс все дополнительные атрибуты записи: `clip_id`, `stage`, `duration_ms`, `error`, `job`, `reason` и т. п.; несериализуемые значения приводятся к строке, трейсбек уходит в `error`, `timestamp` — время создания записи) и `configure_logging(level, log_dir, rotation_mb, backups)`: stdout всегда, файл `logs/shorteditor.log` через `RotatingFileHandler` при заданном `log_dir`. Прежний `bot/logging.py` удалён, импорт переведён на `core.logging`.
-- `core/disk.py` — `DiskUsage`, `read_disk_usage()`, `format_bytes()` и `DiskGuard.check() -> bool`. Алерт отправляется, когда свободно строго меньше `notifications.disk_free_alert_percent`, не чаще `notifications.disk_alert_repeat_hours`; событие `disk_space_low` пишется в лог всегда при срабатывании. При возврате места выше порога троттлинг сбрасывается (событие `disk_space_recovered`), поэтому следующее падение снова даёт алерт. Если notifier упал, алерт не считается отправленным и повторяется на следующей проверке.
+**S3-02 · Извлечение аудио** (`src/shorteditor/pipeline/audio.py`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-02 и история), затем `docs/SPEC.md` §3.3 и `docs/ARCHITECTURE.md`. Вход — `data/downloads/<clip_id>/source.mp4` и статус `transcribing`; выход — WAV 16 kHz mono в `data/audio/`, дальше статус должен вести к ASR (S3-03).
 
-Конфиг: добавлен `notifications.disk_alert_repeat_hours` (по умолчанию 6, минимум 1), `disk_free_alert_percent` ограничен 1–100. `AppSettings.log_level` теперь `None` по умолчанию: уровень берётся из `LOG_LEVEL`, иначе из `logging.level`.
+## 6. Окружение этой сессии
 
-Приложение: `config.yaml` читается один раз на старте и **необязателен** — при отсутствии файла действуют дефолты `AppConfig` (это снимает падение в контейнере, где конфига нет). Логи с ротацией настраиваются сразу. Job `disk_check` регистрируется по умолчанию, поэтому планировщик теперь запускается всегда — с одним `disk_check`, если других jobs не передали; путь для проверки — каталог БД (`data/`).
-
-Проверки S1-06: `python -m pytest -q` — 77 passed; `python -m ruff check .` — без замечаний; `python -c "import shorteditor.bot"` — успешно.
-
-S1-07 добавляет `.github/workflows/ci.yml`: push в `main`, `pull_request` и ручной запуск; один job на `ubuntu-latest` с Python 3.11 (как в `docker/Dockerfile`), кэш pip по `pyproject.toml`, `permissions: contents: read`, concurrency с отменой устаревших прогонов, таймаут 10 минут. Шаги: установка `.[test,dev]`, `python -m ruff check .`, `python -m pytest -q`. Тот же прогон выполнен в контейнере `python:3.11-slim` — 77 passed, Ruff чистый; `.github/workflows/ci.yml` распарсен и проверен по ключевым полям.
-
-S2-01 добавляет `parser/twitch.py`: app token cache с 60-секундным запасом и `asyncio.Lock`, один повтор после 401, ограниченные retry 429/5xx (`Retry-After`, затем `Ratelimit-Reset`, экспоненциальный бэкофф), typed mapping клипа и пагинация с пределами страниц/клипов. HTTP-настройки — `parser.http_timeout_seconds` (10) и `parser.http_max_attempts` (3), aiohttp добавлен явной зависимостью. Клиент не читает `.env` и не подключён к другим компонентам. Проверки: 91 passed локально и в `python:3.11-slim`, Ruff чистый, импорты без сети.
-
-S2-02 добавляет `parser/filters.py`: `FilterSettings`/`build_settings` резолвят названия категорий через `/games` и логины каналов через `/users` в id (неизвестное значение → `FilterConfigError`), `evaluate_clip`/`filter_clips` применяют фильтры §3.1 с включительными границами (60.0 — принят, 60.1 — нет), `select_candidates` отбрасывает уже сохранённые `clip_id` с причиной `duplicate`. В `TwitchHelixClient` добавлены `get_games`/`get_users` с чанками по 100 и общим `_authorized_get`. `ClipRepository.create_clip` возвращает `bool`, добавлен `existing_clip_ids` (чанки по 500). `ParserConfig` жёстко ограничивает `max_duration_seconds ≤ 60`, `min_duration_seconds ≥ 1`, `min_views ≥ 0` и проверяет `min ≤ max`. Проверки: 120 passed локально и в `python:3.11-slim`, Ruff чистый, импорты без сети.
-
-## 3. Что НЕ проверено
-
-- Реальное Telegram polling с действительным токеном и Telegram API не проверено.
-- Доставка алерта о диске в Telegram проверена только на fake notifier; живая отправка не выполнялась.
-- Ротация проверена конфигурацией handler'а (`maxBytes`, `backupCount`), а не реальным переполнением файла под нагрузкой.
-- Троттлинг алертов живёт в памяти: после рестарта возможен повторный алерт раньше, чем через `disk_alert_repeat_hours`.
-- Поведение после `kill -9` проверено имитацией старого `claimed_at` и перезапуском worker, но не реальным убийством процесса.
-- SQLite advisory-lock проверен на одном процессе; конкурентная работа двух реальных процессов на одном файле SQLite не проверялась.
-- Реальные parser/digest jobs пока не передаются приложению; `candidate_ttl_scan` и `disk_check` регистрируются автоматически. Проверены расписания и lifecycle scheduler.
-- Реальный запрос к Twitch с боевыми ключами, фактический rate limit и поведение при длительном 429 не проверялись (реальный запрос не запускался и не нужен для unit-тестов).
-- S2-02: реальные Helix `/games` и `/users` с боевыми ключами не запрашивались; поведение при опечатке в конфиге на живой установке (ошибка резолва в job) не проверялось.
-- S2-03: живая отправка фото-карточки и нажатия кнопок в Telegram не проверялись; поведение при устаревшем сообщении (нельзя убрать клавиатуру) покрыто только обработкой `AiogramError`, реальный ответ Bot API не наблюдался.
-- S2-04: проверена локально и в `python:3.11-slim` (164 passed, Ruff чистый); не проверены живая команда `/filters` в Telegram и сохранение overlay после рестарта контейнера с volume.
-- S2-05: не проверены живое редактирование карточек в Telegram, поведение при превышении лимита длины caption и фактический интервал скана в контейнере.
-- Реальное кеширование модели Whisper: volume `/models` и `HF_HOME=/models` настроены, но модель ещё не скачивалась (появится в S3-03).
-- Рендер `.ass` через `ass=` — до S3-06 нечего проверять.
-- Запуск под пользователем `app` на Linux-сервере с bind-mount: на Docker Desktop Windows права маскируются, на Ubuntu возможны проблемы с владельцем `./data`. Проверить при первом деплое на сервер.
-- `config.yaml` не копируется в образ и не монтируется в Compose. Теперь это не роняет старт (дефолты), но настройки поведения из файла в контейнере не применяются — решить до подключения конвейера в S2.
-- CI-workflow проверен на GitHub: первый прогон `46062818232` — зелёный за 23 секунды (кэш pip и таймауты в норме). После обновления экшенов до Node.js 24 (`actions/checkout@v7`, `actions/setup-python@v7`) выполнен повторный прогон. Branch protection не настраивался: обязательность проверки в настройках репозитория не включена.
-- Docker-образ после S1-06 пересобирался: в контейнере пишется `logs/shorteditor.log` с extra-полями, запуск без env даёт exit 1.
-
-S2-03 добавляет `bot/cards.py`: `CandidateCard`, `format_card` (HTML-подпись с экранированием и ссылкой только http/https), `build_keyboard` (`clip:approve:<id>` / `clip:reject:<id>`), `parse_callback`, `send_candidate` (фото + `NEW → SENT_TO_ADMIN`). В `bot/handlers.py` добавлен callback-обработчик и `apply_decision`: решение принимается только из `sent_to_admin`, повтор идемпотентен, поздний клик не меняет статус; одобрение ставит только `approved`, скачивание остаётся worker'у. `app.py` передаёт общий `ClipRepository` в роутер. Проверки: 127 passed локально и в `python:3.11-slim`, Ruff чистый, импорты без сети.
-
-## 4. Следующий шаг
-
-**S3-01 · Скачивание клипа** (`src/shorteditor/pipeline/download.py`) — следующая свободная задача. Сначала открыть `docs/TASKS.md` (карточку S3-01 и историю), затем `docs/SPEC.md` §5 и `docs/ARCHITECTURE.md`. Блокер один: скачивание разрешено только после одобрения админа, поэтому S3-01 подключается к статусу `approved`.
-
-По просьбе пользователя работа остановлена после S2-05: новые задачи не начаты, ветка `task/S2-05-candidate-ttl` смержена в `main` и запушена.
-
-Проверки S2-05, фактически запущенные:
-- `python -m pytest -q` — 174 passed локально; те же 174 в `python:3.11-slim`.
-- `python -m ruff check .` — без замечаний.
-- `python -c "import shorteditor.bot.app, shorteditor.bot.expiry, shorteditor.storage.repository"` — успешно.
-
-## 5. Публикация
-
-`main` запушен под аккаунтом `fedorshibeko8-bot` (gh auth active, токен со scope `repo` и `workflow`). Схема работы: ветка `task/<ID>-<кратко>` → PR или локальный merge в `main`; журналы обновляются в том же PR/коммите.
-
-## 6. Окружение
-
-- Windows, рабочий каталог `C:\Users\Lenovo\Desktop\shortEditor`.
-- Python 3.15.2 (пакет требует ≥ 3.11; прод-образ и CI — 3.11).
-- Docker Desktop + Engine 29.9.3, Compose CLI v5.7.0.
-- pytest 9.2.0, 174 теста; Ruff 0.11+.
-- Copilot CLI на этой машине: запускать с `--allow-all --no-ask-user --no-eager-powershell-resolution`; опции `--deny-tool` и `--usage-output-file` на Windows ломают запуск `pwsh` (`Отказано в доступе (os error 5)`) — push запрещать инструкцией в промпте, а не deny-rule.
-- С 2026-11-30 Copilot CLI отвечает `Access denied by policy settings (Request ID ...)`: подписка/политика не даёт доступ к CLI. Задачи S1-07…S2-05 доведены вручную агентом OpenCode.
+- Windows, рабочий каталог `C:\Users\Vladimir\Documents\deepseek-harness\default-workspace`.
+- Python 3.12.10, локальный venv `.venv` (в git не попадает).
+- ⚠️ pip-кеш на этой машине сломан: `pip install` без флагов виснет после ответа 304 от `pypi.org`. Лечится `--no-cache-dir`. Полезно помнить при следующей установке зависимостей.
+- Docker/Docker Compose недоступны; контейнерные проверки из прошлых сессий повторить нельзя.
+- `gh` авторизован как `fowgsl123-dev`; push в `fedorshibeko8-bot/shortEditor` разрешён (`pull`/`push`/`triage`), `admin`/`maintain` — нет.
 
 ## 7. Как проверить, что проект «жив»
 
-```bash
-python -m pytest -q
-python -m ruff check .
-docker compose config --quiet
-docker build -t shorteditor:dev -f docker/Dockerfile .
-docker run --rm shorteditor:dev sh -c "ffmpeg -version | head -1; fc-match 'Montserrat ExtraBold'"
-docker run --rm shorteditor:dev; echo "exit=$?"
+```powershell
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m ruff check .
 ```
 
-Ожидаемо: 174 passed, Ruff чистый, конфиг валиден, ffmpeg 5.1.x, `Montserrat-ExtraBold.ttf`, последняя команда — `Startup error: required environment variables ...` и `exit=1`.
+Ожидаемо: `192 passed`, Ruff без замечаний.
+Для запуска без установки пакета: `$env:PYTHONPATH='src'` (pytest подхватывает `src` сам через `pythonpath` в `pyproject.toml`).
 
 ---
 
