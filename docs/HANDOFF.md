@@ -2,7 +2,7 @@
 
 **Обновлено:** 2026-11-30
 **Обновил:** agent (OpenCode)
-**Ветка:** `task/S3-04-text-postprocess` (от `main`); PR ещё не открыт
+**Ветка:** `task/S3-05-ass-generator` (от `main`); PR ещё не открыт
 
 ## 1. Что это за проект
 
@@ -18,14 +18,23 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 | S3-01 — Скачивание клипа | **done**, PR [#3](https://github.com/fedorshibeko8-bot/shortEditor/pull/3) смержен в `main` (`b1fb860`) |
 | S3-02 — Извлечение аудио | **done**, смержено в `main` (PR [#4](https://github.com/fedorshibeko8-bot/shortEditor/pull/4)) |
 | S3-03 — Транскрипция | **done**, смержено в `main` (merge `6d789a6`), CI зелёный |
-| S3-04 — Постобработка текста | **done**, ветка `task/S3-04-text-postprocess` (PR ещё не открыт) |
-| Этап 3 «Конвейер» | начат: 4 из 10 задач |
-| S3-05 и далее | не начаты |
-| Тесты / lint | **240 passed** локально (Python 3.15.2), Ruff без замечаний |
+| S3-04 — Постобработка текста | **done**, смержено в `main` (merge `2733b42`), CI зелёный |
+| S3-05 — Генератор `.ass` | **done**, ветка `task/S3-05-ass-generator` (PR ещё не открыт) |
+| Этап 3 «Конвейер» | начат: 5 из 10 задач |
+| S3-06 и далее | не начаты |
+| Тесты / lint | **260 passed** локально (Python 3.15.2), Ruff без замечаний |
 | CI на PR #3 | **зелёный** (`Ruff and pytest (Python 3.11)`, 25 s) |
 | Docker-образ | **собран и проверен** (2026-11-30): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass`/libass, `Montserrat ExtraBold`, `import shorteditor.pipeline.download` |
 
-## 3. Что добавлено в S3-01, S3-02, S3-03 и S3-04
+## 3. Что добавлено в S3-01, S3-02, S3-03, S3-04 и S3-05
+
+- `src/shorteditor/pipeline/subtitles.py` (S3-05):
+  - `format_ass_time` — `h:mm:ss.cc` с округлением до сантисекунд;
+  - `sanitize_text` / `prepare_text` / `escape_text` — вырезают эмодзи и глифы вне шрифта, схлопывают пробелы, нейтрализуют `{ } \` (ASS не умеет их экранировать надёжно);
+  - `group_lines` — пачки до `max_lines` строк, внутри события строки разделяются `\N`;
+  - `build_ass` — `[Script Info]` с `PlayResX/Y`, стили `Default` и (при хуке) `Hook`, события `Dialogue`; karaoke-режим ставит `{\kNN}` перед каждым словом, `lines` — обычный текст; позиция `\an5\pos(540,1152)` из `margin_v_percent`, хук — слой 1 с `\an8`;
+  - `write_ass` — UTF-8-запись с созданием каталога.
+- `SubtitlesConfig.karaoke_highlight_color` — цвет уже пропетых слов (пусто = `primary_color`), добавлен в `config.example.yaml`.
 
 - `src/shorteditor/pipeline/text.py` (S3-04):
   - `SubtitleLine(words, text)` с `start`/`end` из первого и последнего слова;
@@ -74,7 +83,8 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 
 - Реальные `yt-dlp` (2026.11.23) и `ffprobe` (ffmpeg 9.0.2) проверены вручную: публичный MP4 скачан через `YtDlpFetcher` (2,8 МБ, 5,76 с) и принят `FfprobeProbe`, а заведомо битый файл отвергнут самим ffprobe. Живой клип именно с Twitch не скачивался — проверена общая цепочка, не экстрактор Twitch.
 - Docker-образ собран и проверен 2026-11-30 (`shorteditor:dev`): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass` (libass), `fc-match "Montserrat ExtraBold"` резолвится в `Montserrat-ExtraBold.ttf`, `import shorteditor.pipeline.download` проходит, запуск без env — `exit 1` с перечнем переменных.
-- Тесты в контейнере: `python:3.11-slim` (копия дерева с `chmod 644` для `.py` из-за артефакта bind-mount) → Ruff чистый, `239 passed + 1 skipped` (интеграционный тест ffmpeg пропущен — в slim-образе нет ffmpeg). Локально — 240 passed.
+- Тесты в контейнере: `python:3.11-slim` (копия дерева с `chmod 644` для `.py` из-за артефакта bind-mount) → Ruff чистый, `259 passed + 1 skipped` (интеграционный тест ffmpeg пропущен — в slim-образе нет ffmpeg). Локально — 260 passed.
+- S3-05: сгенерированный `.ass` прогнан через `ffmpeg -vf ass=...` (libass, ffmpeg 9.0.2) без ошибок парсинга; как выглядят строки на реальном кадре и не перекрывает ли хук субтитры — не смотрели.
 - Извлечение аудио проверено только на синтетическом сэмпле (1 с синуса); живой клип Twitch не обрабатывался.
 - Живой клип именно с Twitch не скачивался; проверена общая цепочка yt-dlp → ffprobe, а не экстрактор Twitch.
 - Живой Telegram (polling, карточки, кнопки), как и раньше, не проверялся.
@@ -86,7 +96,7 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 
 ## 5. Следующий шаг
 
-**S3-05 · Генератор `.ass`** (`src/shorteditor/pipeline/subtitles.py`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-05 и история), затем `docs/SPEC.md` §3.5 (субтитры) и `docs/ARCHITECTURE.md`. Вход — `list[SubtitleLine]` из `pipeline/text.py` (или `words_from_json` + `postprocess`), выход — текст `.ass` с karaoke-тегами `\k` по словам, стилем из `subtitles` (шрифт, 68 px, обводка 5 px, позиция 60 % высоты) и таймкодами `h:mm:ss.cc`; нужен fallback-режим `lines`, если karaoke выключен в конфиге. Тесты — snapshot готового `.ass`.
+**S3-06 · Рендер одним проходом** (`src/shorteditor/pipeline/render.py`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-06 и история), затем `docs/SPEC.md` §3.6 и `docs/ARCHITECTURE.md`. Собрать ffmpeg-фильтр: 1080×1920, размытая копия кадра на весь кадр (`gblur`/`boxblur` из `render.background_blur`), исходник целиком (contain, без кропа/зума), субтитры фильтром `ass=` из `pipeline/subtitles.py`; кодирование `libx264 preset medium crf 20` + AAC 192k + `-movflags +faststart`; `fps: auto` не выше 60; статус `rendering` → `sent_for_review`, файл в `data/rendered/`. Вход — `transcript_json` из `clips` + `source.mp4`, поэтому шаг должен сам вызвать `words_from_json` → `postprocess` → `build_ass`.
 
 ## 6. Окружение этой сессии
 
@@ -106,7 +116,7 @@ python -m pytest
 python -m ruff check .
 ```
 
-Ожидаемо: `240 passed`, Ruff без замечаний.
+Ожидаемо: `260 passed`, Ruff без замечаний.
 
 ---
 
