@@ -54,7 +54,8 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 - Windows, рабочий каталог `C:\Users\Vladimir\Documents\deepseek-harness\default-workspace`.
 - Python 3.12.10, локальный venv `.venv` (в git не попадает).
 - ⚠️ pip-кеш на этой машине сломан: `pip install` без флагов виснет после ответа 304 от `pypi.org`. Лечится `--no-cache-dir`. Полезно помнить при следующей установке зависимостей.
-- Docker/Docker Compose не установлены (нет Docker Desktop и дистрибутива WSL); контейнерные проверки из прошлых сессий повторить нельзя. Локально есть `ffmpeg`/`ffprobe` 9.0.2 из WinGet-пакета.
+- Docker: **Docker Desktop 4.100.1 и CLI 29.9.3 установлены через winget (2026-11-30), но движок не стартует** — в системе висит флаг `RebootPending` (включены `Microsoft-Windows-Subsystem-Linux`, `VirtualMachinePlatform`, `Microsoft-Hyper-V-All`, но нужна перезагрузка). `wsl.exe` до перезагрузки отвечает «подсистема не установлена», `docker info` возвращает 500, `docker desktop status` — `stopped`. **После перезагрузки:** запустить Docker Desktop, дождаться `docker info`, затем `docker build -t shorteditor:dev -f docker/Dockerfile .`. Сессия не под админом, поэтому `wsl --install/--update` и любые UAC-действия требуют подтверждения пользователя.
+- Локально есть `ffmpeg`/`ffprobe` 9.0.2 из WinGet-пакета.
 - `yt-dlp` живёт только в `.venv\Scripts` и не виден в PATH: для ручных прогонов добавлять `.venv\Scripts` в PATH или задавать `download.yt_dlp_binary` абсолютным путём. В контейнере проблемы нет — `pip install .` ставит его в `/usr/local/bin`.
 - `gh` авторизован как `fowgsl123-dev`; push в `fedorshibeko8-bot/shortEditor` разрешён (`pull`/`push`/`triage`), `admin`/`maintain` — нет.
 
