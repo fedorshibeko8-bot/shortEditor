@@ -15,11 +15,12 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 |---|---|
 | CR-001, S0-04, S1-01…S1-08 | **done** |
 | Этап 2 «Парсер» (S2-01…S2-05) | **done**, этап закрыт |
-| S3-01 — Скачивание клипа | **done**, локально проверено; PR [#3](https://github.com/fedorshibeko8-bot/shortEditor/pull/3) открыт |
+| S3-01 — Скачивание клипа | **done**, PR [#3](https://github.com/fedorshibeko8-bot/shortEditor/pull/3) смержен в `main` (`b1fb860`) |
 | Этап 3 «Конвейер» | начат: 1 из 10 задач |
 | S3-02 и далее | не начаты |
-| Тесты / lint | **192 passed** (Python 3.12.10), Ruff без замечаний |
+| Тесты / lint | **192 passed** локально (Python 3.12.10) и **192 passed в `python:3.11-slim`**, Ruff без замечаний |
 | CI на PR #3 | **зелёный** (`Ruff and pytest (Python 3.11)`, 25 s) |
+| Docker-образ | **собран и проверен** (2026-11-30): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass`/libass, `Montserrat ExtraBold`, `import shorteditor.pipeline.download` |
 
 ## 3. Что добавлено в S3-01
 
@@ -39,8 +40,9 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 ## 4. Что НЕ проверено
 
 - Реальные `yt-dlp` (2026.11.23) и `ffprobe` (ffmpeg 9.0.2) проверены вручную: публичный MP4 скачан через `YtDlpFetcher` (2,8 МБ, 5,76 с) и принят `FfprobeProbe`, а заведомо битый файл отвергнут самим ffprobe. Живой клип именно с Twitch не скачивался — проверена общая цепочка, не экстрактор Twitch.
-- Docker-образ не пересобирался: **Docker в этой среде не установлен** (нет Docker Desktop и дистрибутива WSL). Наличие `yt-dlp` в образе и `ffprobe` из пакета `ffmpeg` не подтверждено на практике.
-- Локально прогонялся только Python 3.12.10; на GitHub CI тот же набор прошёл на Python 3.11 (`Ruff and pytest (Python 3.11)`, 25 s).
+- Docker-образ собран и проверен 2026-11-30 (`shorteditor:dev`): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass` (libass), `fc-match "Montserrat ExtraBold"` резолвится в `Montserrat-ExtraBold.ttf`, `import shorteditor.pipeline.download` проходит, запуск без env — `exit 1` с перечнем переменных.
+- Тесты в контейнере: `python:3.11-slim` → `ruff check .` чистый и `192 passed` (прогон из `git archive`, см. примечание в §6).
+- Живой клип именно с Twitch не скачивался; проверена общая цепочка yt-dlp → ffprobe, а не экстрактор Twitch.
 - Живой Telegram (polling, карточки, кнопки), как и раньше, не проверялся.
 - Сквозной конвейер не работает: после `transcribing` клип останавливается — шага S3-02 ещё нет, worker обрабатывает только `approved`/`downloading`.
 - `data/downloads/` не чистится после успешного рендера/публикации — очистка появится вместе с публикацией (S4-02), до этого каталог растёт.
@@ -54,7 +56,8 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 - Windows, рабочий каталог `C:\Users\Vladimir\Documents\deepseek-harness\default-workspace`.
 - Python 3.12.10, локальный venv `.venv` (в git не попадает).
 - ⚠️ pip-кеш на этой машине сломан: `pip install` без флагов виснет после ответа 304 от `pypi.org`. Лечится `--no-cache-dir`. Полезно помнить при следующей установке зависимостей.
-- Docker: **Docker Desktop 4.100.1 и CLI 29.9.3 установлены через winget (2026-11-30), но движок не стартует** — в системе висит флаг `RebootPending` (включены `Microsoft-Windows-Subsystem-Linux`, `VirtualMachinePlatform`, `Microsoft-Hyper-V-All`, но нужна перезагрузка). `wsl.exe` до перезагрузки отвечает «подсистема не установлена», `docker info` возвращает 500, `docker desktop status` — `stopped`. **После перезагрузки:** запустить Docker Desktop, дождаться `docker info`, затем `docker build -t shorteditor:dev -f docker/Dockerfile .`. Сессия не под админом, поэтому `wsl --install/--update` и любые UAC-действия требуют подтверждения пользователя.
+- Docker: **работает.** Docker Desktop 4.100.1 + CLI 29.9.3, движок Linux 29.9.3, WSL 3.0.5 (ядро 6.18.58.1-1) поставлен после перезагрузки. Схема установки: `winget install Docker.DockerDesktop` → перезагрузка → `docker desktop stop/start`. Сессия не под админом: установка WSL и подобные действия требуют UAC-подтверждения пользователя.
+- ⚠️ Артефакт Windows bind-mount: в контейнере с примонтированным рабочим каталогом Ruff падает с `EXE002` (все файлы выглядят исполняемыми). Поэтому тесты в контейнере гоняются из `git archive HEAD` (корректные права и LF), а не напрямую с монтированием: `git archive --format=tar HEAD -o repo.tar` → `docker run -v ...:/src:ro python:3.11-slim sh -lc "tar -xf /src/repo.tar -C /app && pip install -q --no-cache-dir '.[test,dev]' && python -m ruff check . && python -m pytest"`.
 - Локально есть `ffmpeg`/`ffprobe` 9.0.2 из WinGet-пакета.
 - `yt-dlp` живёт только в `.venv\Scripts` и не виден в PATH: для ручных прогонов добавлять `.venv\Scripts` в PATH или задавать `download.yt_dlp_binary` абсолютным путём. В контейнере проблемы нет — `pip install .` ставит его в `/usr/local/bin`.
 - `gh` авторизован как `fowgsl123-dev`; push в `fedorshibeko8-bot/shortEditor` разрешён (`pull`/`push`/`triage`), `admin`/`maintain` — нет.
