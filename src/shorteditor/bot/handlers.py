@@ -13,6 +13,8 @@ from aiogram.types import CallbackQuery, Message
 
 from shorteditor import __version__
 from shorteditor.bot.cards import Decision, parse_callback
+from shorteditor.bot.filters import filters_command_response
+from shorteditor.core.config import ConfigManager
 from shorteditor.core.statuses import ClipStatus, InvalidStatusTransitionError
 from shorteditor.storage.repository import ClipRepository
 
@@ -69,6 +71,7 @@ def create_handlers(
     database_path: str | Path,
     started_at: float,
     repository: ClipRepository | None = None,
+    config_manager: ConfigManager | None = None,
 ) -> Router:
     router = Router(name="bot")
     clip_repository = repository or ClipRepository(database_path)
@@ -92,6 +95,13 @@ def create_handlers(
         ]
         lines.extend(f"- {status}: {count}" for status, count in counts.items())
         await message.answer("\n".join(lines))
+
+    @router.message(Command("filters"))
+    async def filters_handler(message: Message) -> None:
+        await message.answer(
+            filters_command_response(config_manager, message.text or ""),
+            parse_mode="HTML",
+        )
 
     @router.callback_query(F.data.startswith("clip:"))
     async def moderation_handler(query: CallbackQuery) -> None:

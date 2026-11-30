@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from threading import RLock
 from typing import Any, Literal
@@ -185,9 +188,15 @@ class AppConfig(BaseModel):
 
 
 class ConfigManager:
-    def __init__(self, config_path: str | Path = "config.yaml", env_file: str | Path = ".env") -> None:
+    def __init__(
+        self,
+        config_path: str | Path = "config.yaml",
+        env_file: str | Path = ".env",
+        overlay_path: str | Path | None = None,
+    ) -> None:
         self.config_path = Path(config_path)
         self.env_file = Path(env_file)
+        self.overlay_path = Path(overlay_path) if overlay_path is not None else None
         self._lock = RLock()
         self._settings: AppSettings | None = None
         self._config: AppConfig | None = None
@@ -196,19 +205,93 @@ class ConfigManager:
         env_file = str(self.env_file) if self.env_file.exists() else None
         return AppSettings(_env_file=env_file)
 
+    def _read_base_config(self) -> AppConfig:
+        if not self.config_path.exists():
+            raise FileNotFoundError(f"Configuration file not found: {self.config_path}")
+        with self.config_path.open("r", encoding="utf-8") as stream:
+            raw: Any = yaml.safe_load(stream) or {}
+        if not isinstance(raw, dict):
+            raise TypeError("Configuration root must be a mapping")
+        return AppConfig.model_validate(raw)
+
+    def _read_overlay(self) -> dict[str, Any]:
+        if self.overlay_path is None or not self.overlay_path.exists():
+            return {}
+        with self.overlay_path.open("r", encoding="utf-8") as stream:
+            raw: Any = yaml.safe_load(stream) or {}
+        if not isinstance(raw, dict):
+            raise TypeError("Configuration overlay root must be a mapping")
+        parser = raw.get("parser", {})
+        if not isinstance(parser, dict):
+            raise TypeError("Configuration overlay parser section must be a mapping")
+        return raw
+
+    def _apply_overlay(self, config: AppConfig) -> AppConfig:
+        overlay_parser = self._read_overlay().get("parser", {})
+        if not overlay_parser:
+            return config
+        raw = config.model_dump()
+        raw["parser"] = {**raw["parser"], **overlay_parser}
+        return AppConfig.model_validate(raw)
+
     def load(self) -> AppConfig:
         with self._lock:
-            if not self.config_path.exists():
-                raise FileNotFoundError(f"Configuration file not found: {self.config_path}")
-            with self.config_path.open("r", encoding="utf-8") as stream:
-                raw: Any = yaml.safe_load(stream) or {}
-            if not isinstance(raw, dict):
-                raise TypeError("Configuration root must be a mapping")
-            self._config = AppConfig.model_validate(raw)
+            self._config = self._apply_overlay(self._read_base_config())
+            return self._config
+
+    def load_or_defaults(self) -> AppConfig:
+        with self._lock:
+            try:
+                config = self._read_base_config()
+            except FileNotFoundError:
+                config = AppConfig()
+            self._config = self._apply_overlay(config)
             return self._config
 
     def reload(self) -> AppConfig:
         return self.load()
+
+    @property
+    def parser(self) -> ParserConfig:
+        with self._lock:
+            if self._config is None:
+                self.load_or_defaults()
+            assert self._config is not None
+            return self._config.parser
+
+    def update_parser(self, changes: Mapping[str, Any]) -> AppConfig:
+        with self._lock:
+            if self.overlay_path is None:
+                raise RuntimeError("Overlay path is not configured")
+            if self._config is None:
+                self.load_or_defaults()
+            assert self._config is not None
+
+            parser_data = {**self._config.parser.model_dump(), **changes}
+            parser = ParserConfig.model_validate(parser_data)
+            config_data = self._config.model_dump()
+            config_data["parser"] = parser.model_dump()
+            updated_config = AppConfig.model_validate(config_data)
+
+            overlay = self._read_overlay()
+            overlay_parser = {**overlay.get("parser", {}), **changes}
+            overlay["parser"] = overlay_parser
+            self.overlay_path.parent.mkdir(parents=True, exist_ok=True)
+            file_descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{self.overlay_path.name}.",
+                suffix=".tmp",
+                dir=self.overlay_path.parent,
+            )
+            temporary_path = Path(temporary_name)
+            try:
+                with os.fdopen(file_descriptor, "w", encoding="utf-8") as stream:
+                    yaml.safe_dump(overlay, stream, allow_unicode=True, sort_keys=False)
+                os.replace(temporary_path, self.overlay_path)
+            finally:
+                temporary_path.unlink(missing_ok=True)
+
+            self._config = updated_config
+            return updated_config
 
     @property
     def settings(self) -> AppSettings:
