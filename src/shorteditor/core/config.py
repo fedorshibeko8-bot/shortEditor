@@ -112,6 +112,9 @@ class SubtitleHookConfig(BaseModel):
     position_y_percent: int = 12
 
 
+DEFAULT_FILLERS = ("э", "эм", "ээ", "ну", "вот", "типа", "как бы", "короче")
+
+
 class SubtitlesConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -129,6 +132,7 @@ class SubtitlesConfig(BaseModel):
     max_words_per_line: int = 6
     max_lines: int = 2
     uppercase: bool = False
+    fillers: list[str] = Field(default_factory=lambda: list(DEFAULT_FILLERS))
     hook: SubtitleHookConfig = Field(default_factory=SubtitleHookConfig)
 
 
