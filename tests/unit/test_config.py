@@ -130,6 +130,105 @@ def test_config_reload_applies_parser_changes(tmp_path: Path) -> None:
     assert second.parser.min_views == 500
 
 
+def test_config_overlay_overrides_only_parser_values(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    overlay_path = tmp_path / "parser_overrides.yaml"
+    config_path.write_text(
+        "parser:\n  min_views: 100\n  lookback_hours: 12\nqueue:\n  max_attempts: 4\n",
+        encoding="utf-8",
+    )
+    overlay_path.write_text("parser:\n  min_views: 250\n", encoding="utf-8")
+
+    config = ConfigManager(config_path, overlay_path=overlay_path).load()
+
+    assert config.parser.min_views == 250
+    assert config.parser.lookback_hours == 12
+    assert config.queue.max_attempts == 4
+
+
+def test_update_parser_writes_overlay_and_new_manager_loads_it(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    overlay_path = tmp_path / "parser_overrides.yaml"
+    config_path.write_text("parser:\n  min_views: 100\n", encoding="utf-8")
+    overlay_path.write_text("parser:\n  lookback_hours: 6\n", encoding="utf-8")
+    manager = ConfigManager(config_path, overlay_path=overlay_path)
+    manager.load()
+
+    updated = manager.update_parser({"min_views": 300})
+    reloaded = ConfigManager(config_path, overlay_path=overlay_path).load_or_defaults()
+
+    assert updated.parser.min_views == 300
+    assert manager.parser.min_views == 300
+    assert reloaded.parser.min_views == 300
+    assert reloaded.parser.lookback_hours == 6
+    assert "lookback_hours: 6" in overlay_path.read_text(encoding="utf-8")
+    assert "min_views: 300" in overlay_path.read_text(encoding="utf-8")
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+@pytest.mark.parametrize(
+    ("initial", "changes"),
+    [
+        ({}, {"max_duration_seconds": 61}),
+        ({}, {"min_views": -1}),
+        ({"min_duration_seconds": 10, "max_duration_seconds": 20}, {"max_duration_seconds": 5}),
+    ],
+)
+def test_invalid_parser_update_does_not_write_overlay(
+    tmp_path: Path,
+    initial: dict[str, int],
+    changes: dict[str, int],
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    overlay_path = tmp_path / "parser_overrides.yaml"
+    parser_yaml = "\n".join(f"  {key}: {value}" for key, value in initial.items())
+    config_text = f"parser:\n{parser_yaml}\n" if parser_yaml else "parser: {}\n"
+    config_path.write_text(config_text, encoding="utf-8")
+    overlay_path.write_text("parser:\n  lookback_hours: 8\n", encoding="utf-8")
+    original_overlay = overlay_path.read_text(encoding="utf-8")
+    manager = ConfigManager(config_path, overlay_path=overlay_path)
+    manager.load()
+
+    with pytest.raises(ValidationError):
+        manager.update_parser(changes)
+
+    assert overlay_path.read_text(encoding="utf-8") == original_overlay
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_load_or_defaults_uses_defaults_and_overlay_without_config(tmp_path: Path) -> None:
+    overlay_path = tmp_path / "parser_overrides.yaml"
+    overlay_path.write_text("parser:\n  min_views: 321\n", encoding="utf-8")
+
+    config = ConfigManager(
+        tmp_path / "missing.yaml",
+        overlay_path=overlay_path,
+    ).load_or_defaults()
+
+    assert config.parser.min_views == 321
+    assert config.queue.max_attempts == AppConfig().queue.max_attempts
+
+
+def test_load_or_defaults_uses_defaults_without_config_or_overlay(tmp_path: Path) -> None:
+    config = ConfigManager(tmp_path / "missing.yaml").load_or_defaults()
+
+    assert config == AppConfig()
+
+
+def test_load_still_requires_config_file(tmp_path: Path) -> None:
+    manager = ConfigManager(tmp_path / "missing.yaml", overlay_path=tmp_path / "overlay.yaml")
+
+    with pytest.raises(FileNotFoundError):
+        manager.load()
+
+
+def test_update_parser_requires_overlay_path(tmp_path: Path) -> None:
+    manager = ConfigManager(tmp_path / "missing.yaml")
+
+    with pytest.raises(RuntimeError, match="Overlay path is not configured"):
+        manager.update_parser({"min_views": 200})
+
+
 @pytest.mark.parametrize("fps", ["auto", 60])
 def test_render_fps_accepts_auto_and_valid_integer(fps: str | int) -> None:
     config = AppConfig.model_validate({"render": {"fps": fps}})

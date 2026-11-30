@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from shorteditor.bot.handlers import create_handlers
 from shorteditor.bot.middleware import AdminOnlyMiddleware
 from shorteditor.bot.notifications import TelegramNotifier
-from shorteditor.core.config import AppConfig, load_config, load_settings
+from shorteditor.core.config import AppConfig, ConfigManager, load_settings
 from shorteditor.core.disk import DiskGuard
 from shorteditor.core.logging import configure_logging
 from shorteditor.core.scheduler import (
@@ -78,21 +78,19 @@ class BotApplication:
         self.worker_task: asyncio.Task[None] | None = None
         self.scheduler: Scheduler | None = None
         self.scheduler_task: asyncio.Task[None] | None = None
+        self.config_manager: ConfigManager | None = None
         self._stopping = asyncio.Event()
-
-    @staticmethod
-    def _load_config() -> AppConfig:
-        """config.yaml может отсутствовать (например, в контейнере) — тогда действуют дефолты."""
-
-        try:
-            return load_config()
-        except FileNotFoundError:
-            return AppConfig()
 
     async def start(self) -> None:
         self.started_at = time.monotonic()
         settings = load_settings()
-        config = self._load_config()
+        self.config_manager = ConfigManager(
+            "config.yaml",
+            ".env",
+            overlay_path=self.database_path.parent / "parser_overrides.yaml",
+        )
+        self.config_manager.load_or_defaults()
+        config = self.config_manager.config
         self.config = config
         configure_logging(
             settings.log_level or config.logging.level,
@@ -108,12 +106,18 @@ class BotApplication:
         self.dispatcher.message.middleware(AdminOnlyMiddleware(settings.telegram_admin_id))
         self.dispatcher.callback_query.middleware(AdminOnlyMiddleware(settings.telegram_admin_id))
         self.dispatcher.include_router(
-            create_handlers(self.database_path, self.started_at, repository)
+            create_handlers(
+                self.database_path,
+                self.started_at,
+                repository,
+                config_manager=self.config_manager,
+            )
         )
         await self.bot.set_my_commands(
             [
                 BotCommand(command="start", description="Запустить бота"),
                 BotCommand(command="status", description="Показать состояние"),
+                BotCommand(command="filters", description="Показать и изменить фильтры"),
             ]
         )
 
