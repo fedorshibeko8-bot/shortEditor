@@ -6,9 +6,12 @@ import aiosqlite
 import pytest
 
 from shorteditor.bot.app import _build_scheduler_jobs
-from shorteditor.bot.handlers import count_statuses
+from shorteditor.bot.cards import Decision
+from shorteditor.bot.handlers import DecisionOutcome, apply_decision, count_statuses
 from shorteditor.bot.middleware import AdminOnlyMiddleware
+from shorteditor.core.statuses import ClipStatus
 from shorteditor.storage.database import initialize_database
+from shorteditor.storage.repository import ClipRepository
 
 
 def test_scheduler_registers_only_supplied_callbacks_with_configured_schedules() -> None:
@@ -68,3 +71,34 @@ async def test_empty_database_status_counts_are_honest(tmp_path) -> None:
 
     assert counts
     assert all(count == 0 for count in counts.values())
+
+
+@pytest.mark.asyncio
+async def test_late_click_on_expired_card_does_not_change_status(tmp_path) -> None:
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    await repository.create_clip("clip-1")
+    await repository.mark_sent_to_admin(
+        "clip-1",
+        chat_id=77,
+        message_id=4321,
+        caption="card",
+    )
+    async with aiosqlite.connect(database_path) as db:
+        await db.execute(
+            "UPDATE clips SET sent_to_admin_at = '2000-01-01T00:00:00.000Z' WHERE clip_id = 'clip-1'"
+        )
+        await db.commit()
+
+    assert await repository.expire_candidates(24)
+    assert (
+        await apply_decision(repository, "clip-1", Decision.APPROVE)
+        is DecisionOutcome.INVALID_TRANSITION
+    )
+    assert await repository.get_status("clip-1") == ClipStatus.REJECTED
+    async with aiosqlite.connect(database_path) as db:
+        cursor = await db.execute(
+            "SELECT rejection_reason FROM clips WHERE clip_id = 'clip-1'"
+        )
+        assert await cursor.fetchone() == ("expired",)

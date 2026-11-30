@@ -37,8 +37,9 @@ async def test_idempotent_migration_creates_tables_and_ttl_index(tmp_path: Path)
         "background_job_locks",
     } <= tables
     assert "sent_to_admin_at" in clip_columns
+    assert {"card_chat_id", "card_message_id", "card_caption"} <= clip_columns
     assert "idx_clips_status_sent_at" in indexes
-    assert migrations == [1, 2]
+    assert migrations == [1, 2, 3]
 
 
 @pytest.mark.asyncio
@@ -61,6 +62,7 @@ async def test_migration_upgrades_existing_clips_table(tmp_path: Path) -> None:
         cursor = await db.execute("SELECT status FROM clips WHERE clip_id = 'existing-clip'")
         existing_clip = await cursor.fetchone()
     assert "sent_to_admin_at" in columns
+    assert {"card_chat_id", "card_message_id", "card_caption"} <= columns
     assert existing_clip == ("new",)
 
 
@@ -111,6 +113,151 @@ async def test_existing_clip_ids_chunks_input_and_handles_empty_iterable(
     all_ids = (f"candidate-{index}" for index in range(1001))
     assert await repository.existing_clip_ids(all_ids) == {"candidate-5", "candidate-1000"}
     assert await repository.existing_clip_ids(iter(())) == set()
+
+
+@pytest.mark.asyncio
+async def test_mark_sent_to_admin_stores_card_reference_once(tmp_path: Path) -> None:
+    db_path = tmp_path / "shorteditor.db"
+    await initialize_database(db_path)
+    repository = ClipRepository(db_path)
+    await repository.create_clip("clip-1")
+
+    assert await repository.mark_sent_to_admin(
+        "clip-1",
+        chat_id=77,
+        message_id=4321,
+        caption="<b>Title</b>",
+    )
+    assert not await repository.mark_sent_to_admin(
+        "clip-1",
+        chat_id=77,
+        message_id=9999,
+        caption="second",
+    )
+
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT status, sent_to_admin_at, card_chat_id, card_message_id, card_caption
+            FROM clips WHERE clip_id = 'clip-1'
+            """
+        )
+        status, sent_at, chat_id, message_id, caption = await cursor.fetchone()
+        events_cursor = await db.execute(
+            "SELECT COUNT(*) FROM events WHERE clip_id = 'clip-1' AND event_type = ?",
+            ("status_transition",),
+        )
+        event_count = (await events_cursor.fetchone())[0]
+
+    assert status == ClipStatus.SENT_TO_ADMIN.value
+    assert sent_at
+    assert (chat_id, message_id, caption) == (77, 4321, "<b>Title</b>")
+    assert event_count == 1
+
+
+@pytest.mark.asyncio
+async def test_expire_candidates_rejects_only_stale_cards(tmp_path: Path) -> None:
+    db_path = tmp_path / "shorteditor.db"
+    await initialize_database(db_path)
+    repository = ClipRepository(db_path)
+    for clip_id in ("stale-a", "stale-b", "fresh", "untouched"):
+        await repository.create_clip(clip_id)
+        if clip_id != "untouched":
+            await repository.mark_sent_to_admin(
+                clip_id,
+                chat_id=77,
+                message_id=1000,
+                caption=f"card {clip_id}",
+            )
+
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "UPDATE clips SET sent_to_admin_at = '2000-01-01T00:00:00.000Z' WHERE clip_id = 'stale-a'"
+        )
+        await db.execute(
+            "UPDATE clips SET sent_to_admin_at = '2000-01-02T00:00:00.000Z' WHERE clip_id = 'stale-b'"
+        )
+        await db.commit()
+
+    assert [candidate.clip_id for candidate in await repository.expire_candidates(24, limit=1)] == [
+        "stale-a"
+    ]
+    assert [candidate.clip_id for candidate in await repository.expire_candidates(24)] == [
+        "stale-b"
+    ]
+    assert await repository.expire_candidates(24) == []
+    assert await repository.get_status("fresh") == ClipStatus.SENT_TO_ADMIN
+    assert await repository.get_status("untouched") == ClipStatus.NEW
+
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            "SELECT clip_id, rejection_reason FROM clips WHERE clip_id LIKE 'stale-%' ORDER BY clip_id"
+        )
+        stale_rows = await cursor.fetchall()
+        statuses_cursor = await db.execute(
+            "SELECT status FROM clips WHERE clip_id LIKE 'stale-%'"
+        )
+        stale_statuses = {row[0] for row in await statuses_cursor.fetchall()}
+
+    assert stale_rows == [("stale-a", "expired"), ("stale-b", "expired")]
+    assert stale_statuses == {ClipStatus.REJECTED.value}
+
+
+@pytest.mark.asyncio
+async def test_expire_candidates_returns_card_reference_and_validates_arguments(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "shorteditor.db"
+    await initialize_database(db_path)
+    repository = ClipRepository(db_path)
+    await repository.create_clip("clip-1")
+    await repository.mark_sent_to_admin(
+        "clip-1",
+        chat_id=77,
+        message_id=4321,
+        caption="<b>Card</b>",
+    )
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "UPDATE clips SET sent_to_admin_at = '2000-01-01T00:00:00.000Z' WHERE clip_id = 'clip-1'"
+        )
+        await db.commit()
+
+    candidate = (await repository.expire_candidates(1))[0]
+    assert candidate.clip_id == "clip-1"
+    assert candidate.chat_id == 77
+    assert candidate.message_id == 4321
+    assert candidate.caption == "<b>Card</b>"
+
+    with pytest.raises(ValueError):
+        await repository.expire_candidates(0)
+    with pytest.raises(ValueError):
+        await repository.expire_candidates(1, limit=0)
+
+
+@pytest.mark.asyncio
+async def test_expired_rejects_are_counted_apart_from_manual_rejects(
+    tmp_path: Path,
+) -> None:
+    from shorteditor.bot.handlers import count_expired, count_statuses
+
+    db_path = tmp_path / "shorteditor.db"
+    await initialize_database(db_path)
+    repository = ClipRepository(db_path)
+    await repository.create_clip("manual")
+    await repository.create_clip("expired")
+    await repository.transition("manual", ClipStatus.SENT_TO_ADMIN)
+    await repository.transition("manual", ClipStatus.REJECTED, rejection_reason="admin")
+    await repository.transition("expired", ClipStatus.SENT_TO_ADMIN)
+    await repository.transition("expired", ClipStatus.REJECTED, rejection_reason="expired")
+
+    async with aiosqlite.connect(db_path) as db:
+        counts = await count_statuses(db)
+        expired = await count_expired(db)
+
+    assert counts[ClipStatus.REJECTED.value] == 1
+    assert expired == 1
+    assert sum(counts.values()) + expired == 2
 
 
 @pytest.mark.asyncio
