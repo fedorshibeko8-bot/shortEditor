@@ -4,7 +4,7 @@
 Правила ведения — в `AGENTS.md` §3–§5. Здесь только статусы и факты; обсуждения — в `docs/DECISIONS.md`.
 
 **Легенда статусов:** `todo` · `in_progress` · `blocked` · `review` · `done`
-**Последнее обновление:** 2026-11-30 · S2-05 (TTL карточек модерации) готова; этап 2 закрыт, следующая задача S3-01.
+**Последнее обновление:** 2026-11-30 · S3-01 (скачивание клипа) готова; этап 3 начат, следующая задача S3-02.
 
 ---
 
@@ -15,10 +15,10 @@
 | 0. Каркас репозитория | 4 | 4 | 0 | 0 | 0 |
 | 1. Каркас приложения | 8 | 8 | 0 | 0 | 0 |
 | 2. Парсер | 5 | 5 | 0 | 0 | 0 |
-| 3. Конвейер | 10 | 0 | 0 | 0 | 10 |
+| 3. Конвейер | 10 | 1 | 0 | 0 | 9 |
 | 4. Публикация | 4 | 0 | 0 | 0 | 4 |
 | 5. Доработки | 4 | 0 | 0 | 0 | 4 |
-| **Итого** | **35** | **17** | **0** | **0** | **18** |
+| **Итого** | **35** | **18** | **0** | **0** | **17** |
 
 ---
 
@@ -223,14 +223,14 @@
 ## Этап 3 · Конвейер
 
 ### S3-01 · Скачивание клипа
-- status: todo
-- owner: —
+- status: done
+- owner: lead (DSH), 2026-11-30
 - depends on: S1-05, S2-03
 - area: `src/shorteditor/pipeline/download.py`
 - acceptance:
-  - [ ] yt-dlp качает MP4 в `data/downloads/<clip_id>/`, проверка что файл валиден (ffprobe)
-  - [ ] ретраи до 3, таймаут, очистка мусора при ошибке
-  - [ ] статус `downloading` → `transcribing`
+  - [x] yt-dlp качает MP4 в `data/downloads/<clip_id>/`, проверка что файл валиден (ffprobe)
+  - [x] ретраи до 3, таймаут, очистка мусора при ошибке
+  - [x] статус `downloading` → `transcribing`
 
 ### S3-02 · Извлечение аудио
 - status: todo
@@ -454,4 +454,6 @@
 2026-11-29 · verify/S2-03 · agent (OpenCode) · найдена вторая причина OS error 5: `--usage-output-file` (как и `--deny-tool`) ломает запуск `pwsh`; Copilot теперь запускается с `--allow-all --no-ask-user --no-eager-powershell-resolution` без этих флагов; при ревью `apply_decision` ограничен статусом `sent_to_admin` (поздний клик по карточке не отменяет уже принятое решение), удалён ошибочный дубликат ADR D-021 · проверено: 127 pytest passed локально и в `python:3.11-slim`, Ruff без замечаний, импорты `shorteditor.bot` и `shorteditor.bot.cards` · не проверено: живая отправка фото и нажатия кнопок в Telegram, поведение устаревшего сообщения · следующий шаг: S2-04 (редактирование фильтров из TG)
 2026-11-30 · verify/S2-04 · agent (OpenCode) · проверены overlay-конфиг и команда `/filters`: значения применяются в памяти через `ConfigManager.update_parser`, overlay пишется атомарно в `data/parser_overrides.yaml`, невалидный ввод не меняет файл · проверено: 164 pytest passed локально и в `python:3.11-slim`, Ruff без замечаний, импорты `shorteditor.bot` и `shorteditor.bot.filters` · не проверено: живая команда `/filters` в Telegram и сохранение overlay после рестарта контейнера · следующий шаг: S2-05 (TTL карточек модерации №1)
 2026-11-30 · S2-05 · agent (OpenCode) · Copilot CLI недоступен: запуск завершается `Access denied by policy settings`; задача сделана вручную. Добавлены миграция v3 (`card_chat_id`, `card_message_id`, `card_caption`), `mark_sent_to_admin`, `expire_candidates`, модуль `bot/expiry.py` с редактированием карточек без кнопок и пометкой «Просрочено», job `candidate_ttl_scan` в планировщике, раздельный подсчёт `rejected` и `expired` в `/status`; тесты на миграцию, истечение, ошибки Telegram, поздний клик · проверено: 174 pytest passed локально и в `python:3.11-slim`, Ruff без замечаний, импорты `shorteditor.bot.app`, `shorteditor.bot.expiry`, `shorteditor.storage.repository` · не проверено: живое редактирование карточек в Telegram, поведение при превышении лимита длины caption, фактический интервал скана в контейнере · следующий шаг: S3-01 (скачивание клипа)
+2026-11-30 · S3-01 · lead (DSH) · добавлены `pipeline/download.py` (`YtDlpFetcher` за интерфейсом `ClipFetcher`, `FfprobeProbe`, `run_command` с kill по таймауту, `DownloadStep`: `approved`/`downloading` → `downloading` → `transcribing`, рабочий каталог `data/downloads/<clip_id>/source.mp4`, полная очистка каталога при любой ошибке), `DownloadConfig` и секция `download` в шаблоне, `ClipRepository.get_clip`, зависимость `yt-dlp` и проводка шага в `BotApplication` (worker теперь стартует всегда, пользовательские хендлеры переопределяют встроенные) · проверено: 192 pytest passed (18 новых), Ruff без замечаний, импорты и разбор `config.example.yaml` · не проверено: реальная загрузка через yt-dlp/ffprobe (бинарники в тестах замоканы), пересборка Docker-образа (Docker в этой среде недоступен), прогон на Python 3.11 · следующий шаг: S3-02 (извлечение аудио)
+2026-11-30 · verify/S3-01 · lead (DSH) · PR #3 (`task/S3-01-download`) открыт; CI на GitHub прошёл на Python 3.11 (`Ruff and pytest`, 25 s) — это закрывает пробел с локальным прогоном только на 3.12.10 · не проверено: реальные yt-dlp/ffprobe, пересборка Docker-образа (Docker в среде недоступен) · следующий шаг: merge PR #3, затем S3-02 (извлечение аудио)
 ```

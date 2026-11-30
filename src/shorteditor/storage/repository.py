@@ -26,6 +26,16 @@ class ExpiredCandidate:
     caption: str | None
 
 
+@dataclass(frozen=True)
+class ClipRecord:
+    clip_id: str
+    status: ClipStatus
+    clip_url: str | None
+    duration_sec: float | None
+    title: str | None
+    channel_login: str | None
+
+
 class ClipRepository:
     def __init__(self, database_path: str | Path) -> None:
         self.database_path = str(database_path)
@@ -69,6 +79,28 @@ class ClipRepository:
                 )
                 existing.update(row[0] for row in await cursor.fetchall())
         return existing
+
+    async def get_clip(self, clip_id: str) -> ClipRecord | None:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                """
+                SELECT clip_id, status, clip_url, duration_sec, title, channel_login
+                FROM clips
+                WHERE clip_id = ?
+                """,
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return ClipRecord(
+            clip_id=str(row[0]),
+            status=ClipStatus(row[1]),
+            clip_url=row[2],
+            duration_sec=row[3],
+            title=row[4],
+            channel_login=row[5],
+        )
 
     async def get_status(self, clip_id: str) -> ClipStatus | None:
         async with aiosqlite.connect(self.database_path) as db:

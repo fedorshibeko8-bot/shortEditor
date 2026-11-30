@@ -26,6 +26,13 @@ queue:
   claim_ttl_minutes: 15
   poll_interval_seconds: 5
 
+download:
+  directory: data/downloads   # рабочий каталог: <directory>/<clip_id>/source.mp4
+  timeout_seconds: 300        # таймаут одного запуска yt-dlp
+  yt_dlp_binary: yt-dlp
+  ffprobe_binary: ffprobe
+  ffprobe_timeout_seconds: 30 # проверка валидности скачанного MP4
+
 transcribe:
   provider: faster-whisper   # интерфейс transcribe(audio) -> words[]; альтернатива: groq
   model: medium              # fallback: large-v3
