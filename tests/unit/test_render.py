@@ -7,6 +7,7 @@ import pytest
 
 from shorteditor.core.config import RenderConfig, SubtitlesConfig
 from shorteditor.core.statuses import ClipStatus
+from shorteditor.pipeline.download import SOURCE_FILENAME
 from shorteditor.pipeline.render import (
     ASS_FILENAME,
     RENDER_FILENAME,
@@ -532,3 +533,33 @@ async def test_text_override_with_wrong_word_count_fails_the_step(tmp_path: Path
 
     with pytest.raises(TextOverrideError, match="слов"):
         await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+
+
+@pytest.mark.asyncio
+async def test_renderer_passes_absolute_paths_when_running_from_version_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """ffmpeg runs with cwd = version dir, so relative input would break."""
+    from shorteditor.pipeline import render as render_module
+
+    captured: dict[str, object] = {}
+
+    async def fake_run_command(command, timeout, cwd=None):  # type: ignore[no-untyped-def]
+        captured["command"] = list(command)
+        captured["cwd"] = cwd
+        Path(command[-1]).write_bytes(b"x")
+        return render_module.CommandResult(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(render_module, "run_command", fake_run_command)
+    renderer = FfmpegRenderer(config())
+    source = Path("data") / "downloads" / "clip-1" / SOURCE_FILENAME
+    output = tmp_path / "rendered" / "clip-1" / "v1" / RENDER_FILENAME
+
+    await renderer.render(source, output, fps=30)
+
+    command = captured["command"]
+    assert isinstance(command, list)
+    input_argument = Path(command[command.index("-i") + 1])
+    assert input_argument.is_absolute()
+    assert Path(command[-1]).is_absolute()
+    assert captured["cwd"] == output.parent.resolve()

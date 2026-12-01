@@ -260,11 +260,16 @@ class FfmpegRenderer:
         return parse_frame_rate(result.stdout)
 
     async def render(self, source: Path, output: Path, *, fps: int | None) -> Path:
-        output.parent.mkdir(parents=True, exist_ok=True)
+        # ffmpeg runs with cwd = output.parent so `ass=subtitles.ass` needs no
+        # escaping; both paths must therefore be absolute, otherwise a relative
+        # source resolves against the wrong directory.
+        absolute_source = Path(source).resolve()
+        absolute_output = Path(output).resolve()
+        absolute_output.parent.mkdir(parents=True, exist_ok=True)
         result = await run_command(
-            build_render_command(source, output, self.config, fps=fps),
+            build_render_command(absolute_source, absolute_output, self.config, fps=fps),
             self.config.timeout_seconds,
-            cwd=output.parent,
+            cwd=absolute_output.parent,
         )
         if result.returncode != 0:
             raise _command_failure("ffmpeg render", result)
