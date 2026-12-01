@@ -7,16 +7,17 @@ from pathlib import Path
 from typing import Protocol
 
 from shorteditor.core.config import RenderConfig, SubtitlesConfig
-from shorteditor.core.statuses import ClipStatus
+from shorteditor.core.statuses import ClipStatus, RenderStatus
 from shorteditor.pipeline.download import SOURCE_FILENAME, CommandResult, run_command
 from shorteditor.pipeline.subtitles import build_ass, write_ass
-from shorteditor.pipeline.text import postprocess
-from shorteditor.pipeline.transcribe import words_from_json
-from shorteditor.storage.repository import ClipRepository
+from shorteditor.pipeline.text import SubtitleLine, override_lines, postprocess
+from shorteditor.pipeline.transcribe import Word, words_from_json
+from shorteditor.storage.repository import ClipRepository, RenderOptions, RenderRecord
 
 RENDER_FILENAME = "render.mp4"
 ASS_FILENAME = "subtitles.ass"
 MAX_FPS = 60
+SUPPORTED_SUBTITLE_MODES = frozenset({"karaoke", "lines"})
 
 
 class RenderError(RuntimeError):
@@ -33,8 +34,66 @@ class VideoRenderer(Protocol):
     async def shrink(self, output: Path, *, crf: int) -> Path: ...
 
 
+class ReviewNotifier(Protocol):
+    """Delivers a finished render to the admin (moderation #2).
+
+    Implemented in the bot layer so the pipeline stays free of Telegram markup.
+    """
+
+    async def send_for_review(self, clip_id: str, video: Path, *, version: int) -> None: ...
+
+
 def render_directory(config: RenderConfig, clip_id: str) -> Path:
+    """Per-clip root; every render version lives in its own subdirectory."""
     return Path(config.directory) / clip_id
+
+
+def render_version_directory(config: RenderConfig, clip_id: str, version: int) -> Path:
+    if version < 1:
+        raise ValueError("version must be at least 1")
+    return render_directory(config, clip_id) / f"v{version}"
+
+
+def effective_subtitles_config(
+    config: SubtitlesConfig,
+    options: RenderOptions | None,
+) -> SubtitlesConfig:
+    """Apply moderation #2 overrides on top of the configured subtitle style."""
+    if options is None:
+        return config
+    updates: dict[str, object] = {}
+    if options.subtitles_mode is not None:
+        if options.subtitles_mode not in SUPPORTED_SUBTITLE_MODES:
+            raise RenderError(f"unsupported subtitles mode: {options.subtitles_mode}")
+        updates["mode"] = options.subtitles_mode
+    if options.hook_text is not None:
+        hook_text = options.hook_text.strip()
+        updates["hook"] = config.hook.model_copy(
+            update={"enabled": bool(hook_text), "text": hook_text}
+        )
+    return config.model_copy(update=updates) if updates else config
+
+
+def build_lines(
+    words: list[Word],
+    config: SubtitlesConfig,
+    options: RenderOptions | None,
+) -> list[SubtitleLine]:
+    """Post-process the transcript, then apply an admin text rewrite if any."""
+    lines = postprocess(
+        words,
+        max_chars_per_line=config.max_chars_per_line,
+        max_words_per_line=config.max_words_per_line,
+        fillers=config.fillers,
+    )
+    if options is None or options.text_override is None:
+        return lines
+    return override_lines(
+        lines,
+        options.text_override,
+        max_chars_per_line=config.max_chars_per_line,
+        max_words_per_line=config.max_words_per_line,
+    )
 
 
 def resolve_fps(source_fps: float, config: RenderConfig) -> int | None:
@@ -225,7 +284,13 @@ class FfmpegRenderer:
 
 
 class RenderStep:
-    """Worker step: `rendering` -> .ass + one ffmpeg pass -> `sent_for_review`."""
+    """Worker step: `rendering` -> versioned render -> admin review.
+
+    Each run produces a new version directory (`v1`, `v2`, …), so a revision
+    never overwrites the copy the admin already watched. A render that finished
+    but was not delivered yet is reused instead of re-encoded, which keeps
+    Telegram retries cheap.
+    """
 
     def __init__(
         self,
@@ -235,12 +300,14 @@ class RenderStep:
         subtitles_config: SubtitlesConfig,
         *,
         downloads_directory: str | Path,
+        review_notifier: ReviewNotifier | None = None,
     ) -> None:
         self.repository = repository
         self.renderer = renderer
         self.render_config = render_config
         self.subtitles_config = subtitles_config
         self.downloads_directory = Path(downloads_directory)
+        self.review_notifier = review_notifier
         self._logger = logging.getLogger(__name__)
 
     async def __call__(self, clip_id: str) -> None:
@@ -262,29 +329,88 @@ class RenderStep:
         if not source.is_file():
             raise RenderError(f"source video is missing for clip {clip_id}")
 
-        workdir = render_directory(self.render_config, clip_id)
-        workdir.mkdir(parents=True, exist_ok=True)
-        lines = postprocess(
-            words,
-            max_chars_per_line=self.subtitles_config.max_chars_per_line,
-            max_words_per_line=self.subtitles_config.max_words_per_line,
-            fillers=self.subtitles_config.fillers,
+        options = await self.repository.load_render_options(clip_id)
+        subtitles_config = effective_subtitles_config(self.subtitles_config, options)
+        lines = build_lines(words, subtitles_config, options)
+
+        record = await self._undelivered_render(clip_id)
+        if record is None:
+            record = await self.repository.begin_render(clip_id)
+            output = await self._render(
+                clip_id,
+                record.version,
+                source,
+                lines,
+                subtitles_config,
+                duration_sec=clip.duration_sec,
+            )
+        else:
+            output = Path(record.file_path or "")
+            self._logger.info(
+                "render_reused",
+                extra={
+                    "event": "render_reused",
+                    "clip_id": clip_id,
+                    "stage": "rendering",
+                    "version": record.version,
+                },
+            )
+
+        if self.review_notifier is not None:
+            await self.review_notifier.send_for_review(clip_id, output, version=record.version)
+
+        await self.repository.transition(clip_id, ClipStatus.SENT_FOR_REVIEW)
+        await self.repository.mark_render_delivered(clip_id, record.version)
+        self._logger.info(
+            "render_succeeded",
+            extra={
+                "event": "render_succeeded",
+                "clip_id": clip_id,
+                "stage": "rendering",
+                "version": record.version,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "size_mb": round(output.stat().st_size / (1024 * 1024), 2),
+                "subtitles_mode": subtitles_config.mode,
+            },
         )
+
+    async def _undelivered_render(self, clip_id: str) -> RenderRecord | None:
+        """A version rendered but never sent to the admin — reuse it."""
+        latest = await self.repository.latest_render(clip_id)
+        if latest is None or latest.status is not RenderStatus.RENDERED:
+            return None
+        if not latest.file_path or not Path(latest.file_path).is_file():
+            return None
+        return latest
+
+    async def _render(
+        self,
+        clip_id: str,
+        version: int,
+        source: Path,
+        lines: list[SubtitleLine],
+        subtitles_config: SubtitlesConfig,
+        *,
+        duration_sec: float | None,
+    ) -> Path:
+        workdir = render_version_directory(self.render_config, clip_id, version)
+        workdir.mkdir(parents=True, exist_ok=True)
         write_ass(
             workdir / ASS_FILENAME,
             build_ass(
                 lines,
-                self.subtitles_config,
+                subtitles_config,
                 width=self.render_config.width,
                 height=self.render_config.height,
             ),
         )
 
-        fps = resolve_fps(await self.renderer.probe_fps(source), self.render_config)
+        source_fps = await self.renderer.probe_fps(source)
+        fps = resolve_fps(source_fps, self.render_config)
         output = workdir / RENDER_FILENAME
         try:
             await self.renderer.render(source, output, fps=fps)
-            output = await self._fit_size(output)
+            output, crf = await self._fit_size(output)
         except Exception:
             output.unlink(missing_ok=True)
             raise
@@ -292,26 +418,29 @@ class RenderStep:
         if not output.is_file() or output.stat().st_size == 0:
             raise RenderError(f"ffmpeg produced no output for clip {clip_id}")
 
-        await self.repository.transition(clip_id, ClipStatus.SENT_FOR_REVIEW)
-        self._logger.info(
-            "render_succeeded",
-            extra={
-                "event": "render_succeeded",
-                "clip_id": clip_id,
-                "stage": "rendering",
-                "duration_ms": round((time.monotonic() - started) * 1000),
-                "fps": fps,
-                "size_mb": round(output.stat().st_size / (1024 * 1024), 2),
-            },
+        hook = subtitles_config.hook
+        await self.repository.complete_render(
+            clip_id,
+            version,
+            file_path=str(output),
+            width=self.render_config.width,
+            height=self.render_config.height,
+            fps=str(fps if fps is not None else round(source_fps, 3)),
+            duration_sec=duration_sec,
+            size_bytes=output.stat().st_size,
+            crf=crf,
+            subtitles_mode=subtitles_config.mode,
+            hook_text=hook.text if hook.enabled and hook.text else None,
         )
+        return output
 
-    async def _fit_size(self, output: Path) -> Path:
+    async def _fit_size(self, output: Path) -> tuple[Path, int]:
         limit = self.render_config.max_size_mb * 1024 * 1024
         crf = self.render_config.crf
         for _ in range(self.render_config.max_size_retries):
             size = output.stat().st_size if output.is_file() else 0
             if size <= limit:
-                return output
+                return output, crf
             crf += self.render_config.crf_step
             output = await self.renderer.shrink(output, crf=crf)
             self._logger.info(
@@ -335,4 +464,4 @@ class RenderStep:
                     "limit_mb": self.render_config.max_size_mb,
                 },
             )
-        return output
+        return output, crf

@@ -242,3 +242,82 @@ async def test_moderation_decisions_are_idempotent_and_never_start_download(
             (ClipStatus.DOWNLOADING.value,),
         )
         assert await cursor.fetchall() == []
+
+
+def test_review_keyboard_offers_publish_revise_reject() -> None:
+    from shorteditor.bot.cards import build_review_keyboard
+
+    markup = build_review_keyboard("clip-1")
+
+    datas = [button.callback_data for row in markup.inline_keyboard for button in row]
+    assert datas == [
+        "review:publish:clip-1",
+        "review:revise:clip-1",
+        "review:reject:clip-1",
+    ]
+
+
+def test_review_callback_roundtrip_and_garbage() -> None:
+    from shorteditor.bot.cards import ReviewAction, parse_review_callback
+
+    assert parse_review_callback("review:apply:clip-1") == (
+        ReviewAction.APPLY,
+        "clip-1",
+    )
+    assert parse_review_callback("review:karaoke:abc") == (
+        ReviewAction.TOGGLE_KARAOKE,
+        "abc",
+    )
+    assert parse_review_callback("clip:approve:x") is None
+    assert parse_review_callback("review:nope:x") is None
+    assert parse_review_callback("review:publish:") is None
+    assert parse_review_callback("review:publish:a:b") is None
+
+
+def test_review_callback_rejects_clip_id_too_long_for_telegram() -> None:
+    from shorteditor.bot.cards import build_review_keyboard
+
+    with pytest.raises(ValueError, match="too long"):
+        build_review_keyboard("x" * 60)
+
+
+def test_revision_keyboard_reflects_current_state() -> None:
+    from shorteditor.bot.cards import build_revision_keyboard
+
+    markup = build_revision_keyboard(
+        "clip-1", mode="lines", has_hook=True, has_text_override=True
+    )
+
+    labels = [button.text for row in markup.inline_keyboard for button in row]
+    assert any("Karaoke: выкл" in label for label in labels)
+    assert any("изменён" in label for label in labels)
+    assert any("Заменить хук" in label for label in labels)
+    assert any("Перерендерить" in label for label in labels)
+
+    plain = build_revision_keyboard(
+        "clip-1", mode="karaoke", has_hook=False, has_text_override=False
+    )
+    plain_labels = [button.text for row in plain.inline_keyboard for button in row]
+    assert any("Karaoke: вкл" in label for label in plain_labels)
+    assert any("Изменить текст" in label for label in plain_labels)
+    assert any("Задать хук" in label for label in plain_labels)
+
+
+def test_format_review_caption_escapes_html_and_reports_metadata() -> None:
+    from shorteditor.bot.cards import format_review_caption
+
+    caption = format_review_caption(
+        title="<b>клип</b>",
+        channel_name="streamer",
+        version=2,
+        mode="karaoke",
+        hook_text="ХУК",
+        size_bytes=2 * 1024 * 1024,
+        comment="ок",
+    )
+
+    assert "&lt;b&gt;клип&lt;/b&gt;" in caption
+    assert "Версия: 2" in caption
+    assert "ХУК" in caption
+    assert "2.0 МБ" in caption
+    assert "Комментарий: ок" in caption

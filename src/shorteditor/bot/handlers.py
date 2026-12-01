@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import logging
 import time
 from enum import Enum
@@ -9,16 +10,34 @@ import aiosqlite
 from aiogram import F, Router
 from aiogram.exceptions import AiogramError
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from shorteditor import __version__
-from shorteditor.bot.cards import Decision, parse_callback
+from shorteditor.bot import review
+from shorteditor.bot.cards import (
+    Decision,
+    ReviewAction,
+    build_revision_keyboard,
+    parse_callback,
+    parse_review_callback,
+)
 from shorteditor.bot.filters import filters_command_response
-from shorteditor.core.config import ConfigManager
+from shorteditor.core.config import ConfigManager, SubtitlesConfig
 from shorteditor.core.statuses import ClipStatus, InvalidStatusTransitionError
-from shorteditor.storage.repository import ClipRepository
+from shorteditor.pipeline.cleanup import ClipCleaner
+from shorteditor.pipeline.text import TextOverrideError
+from shorteditor.storage.repository import ClipRepository, RenderOptions
 
 logger = logging.getLogger(__name__)
+
+MAX_HOOK_CHARS = 120
+
+
+class ReviewStates(StatesGroup):
+    awaiting_text = State()
+    awaiting_hook = State()
 
 
 class DecisionOutcome(str, Enum):
@@ -89,9 +108,89 @@ def create_handlers(
     started_at: float,
     repository: ClipRepository | None = None,
     config_manager: ConfigManager | None = None,
+    *,
+    subtitles_config: SubtitlesConfig | None = None,
+    cleaner: ClipCleaner | None = None,
 ) -> Router:
     router = Router(name="bot")
     clip_repository = repository or ClipRepository(database_path)
+    subtitles = subtitles_config or SubtitlesConfig()
+
+    def _panel_text(clip_id: str, options: RenderOptions, version: int) -> str:
+        mode = review.effective_mode(options, subtitles)
+        hook = review.effective_hook_text(options, subtitles)
+        lines = [
+            f"✏️ Переделка клипа <code>{html.escape(clip_id)}</code>",
+            f"Версия: {version} · Субтитры: {mode}",
+            f"Хук: {html.escape(hook) if hook else '—'}",
+            f"Текст: {'изменён админом' if options.text_override else 'из транскрипта'}",
+        ]
+        return "\n".join(lines)
+
+    def _panel_markup(clip_id: str, options: RenderOptions):
+        return build_revision_keyboard(
+            clip_id,
+            mode=review.effective_mode(options, subtitles),
+            has_hook=review.effective_hook_text(options, subtitles) is not None,
+            has_text_override=options.text_override is not None,
+        )
+
+    async def _panel_payload(clip_id: str):
+        options = await review.load_options(clip_repository, clip_id)
+        latest = await clip_repository.latest_render(clip_id)
+        version = latest.version if latest is not None else 0
+        return _panel_text(clip_id, options, version), _panel_markup(clip_id, options)
+
+    async def _refresh_panel(query: CallbackQuery, clip_id: str) -> None:
+        text, markup = await _panel_payload(clip_id)
+        if isinstance(query.message, Message):
+            try:
+                await query.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+                return
+            except AiogramError:
+                logger.exception(
+                    "review_panel_refresh_failed",
+                    extra={
+                        "event": "review_panel_refresh_failed",
+                        "stage": "review",
+                        "clip_id": clip_id,
+                    },
+                )
+        await query.bot.send_message(
+            query.from_user.id, text, parse_mode="HTML", reply_markup=markup
+        )
+
+    async def _finish_review(
+        query: CallbackQuery,
+        outcome: review.ReviewOutcome,
+        applied_text: str,
+        already_text: str,
+    ) -> None:
+        if outcome in {review.ReviewOutcome.APPLIED, review.ReviewOutcome.ALREADY_PROCESSED}:
+            if isinstance(query.message, Message):
+                try:
+                    await query.message.edit_reply_markup(reply_markup=None)
+                except AiogramError:
+                    logger.exception(
+                        "review_keyboard_removal_failed",
+                        extra={
+                            "event": "review_keyboard_removal_failed",
+                            "stage": "review",
+                        },
+                    )
+            text = (
+                already_text
+                if outcome is review.ReviewOutcome.ALREADY_PROCESSED
+                else applied_text
+            )
+            await query.answer(text)
+            return
+        text = (
+            "Клип не найден"
+            if outcome is review.ReviewOutcome.NOT_FOUND
+            else "Клип уже обработан"
+        )
+        await query.answer(text, show_alert=True)
 
     @router.message(Command("start"))
     async def start_handler(message: Message) -> None:
@@ -173,5 +272,161 @@ def create_handlers(
             else "Клип уже обработан"
         )
         await query.answer(text, show_alert=True)
+
+    @router.callback_query(F.data.startswith("review:"))
+    async def review_handler(query: CallbackQuery, state: FSMContext) -> None:
+        parsed = parse_review_callback(query.data or "")
+        if parsed is None:
+            await query.answer("Неизвестное действие", show_alert=True)
+            return
+
+        action, clip_id = parsed
+        logger.info(
+            "clip_review_action",
+            extra={
+                "event": "clip_review_action",
+                "stage": "review",
+                "clip_id": clip_id,
+                "action": action.value,
+            },
+        )
+
+        if action is ReviewAction.PUBLISH:
+            outcome = await review.publish_clip(clip_repository, clip_id)
+            await _finish_review(query, outcome, "Опубликовано", "Уже опубликовано")
+            return
+
+        if action is ReviewAction.REJECT:
+            outcome = await review.reject_clip(
+                clip_repository,
+                clip_id,
+                comment="rejected_at_review",
+                cleaner=cleaner,
+            )
+            await _finish_review(query, outcome, "Отклонено", "Уже отклонено")
+            return
+
+        if action is ReviewAction.REVISE:
+            text, markup = await _panel_payload(clip_id)
+            await query.bot.send_message(
+                query.from_user.id, text, parse_mode="HTML", reply_markup=markup
+            )
+            await query.answer("Выберите, что изменить")
+            return
+
+        if action is ReviewAction.TOGGLE_KARAOKE:
+            options = await review.toggle_karaoke(
+                clip_repository, clip_id, config=subtitles
+            )
+            await _refresh_panel(query, clip_id)
+            await query.answer(f"Субтитры: {review.effective_mode(options, subtitles)}")
+            return
+
+        if action is ReviewAction.EDIT_TEXT:
+            await state.set_state(ReviewStates.awaiting_text)
+            await state.update_data(clip_id=clip_id)
+            await query.answer()
+            await query.bot.send_message(
+                query.from_user.id,
+                "Пришлите новый текст субтитров одним сообщением.\n"
+                "Число слов должно совпадать с текущим текстом, "
+                "таймкоды берутся из транскрипта. Отмена — /cancel.",
+            )
+            return
+
+        if action is ReviewAction.EDIT_HOOK:
+            await state.set_state(ReviewStates.awaiting_hook)
+            await state.update_data(clip_id=clip_id)
+            await query.answer()
+            await query.bot.send_message(
+                query.from_user.id,
+                f"Пришлите текст хука (до {MAX_HOOK_CHARS} символов). "
+                "Пустое сообщение снимает хук. Отмена — /cancel.",
+            )
+            return
+
+        if action is ReviewAction.CLEAR_HOOK:
+            await review.save_hook(clip_repository, clip_id, None)
+            await _refresh_panel(query, clip_id)
+            await query.answer("Хук снят")
+            return
+
+        if action is ReviewAction.APPLY:
+            outcome = await review.request_revision(
+                clip_repository, clip_id, comment="revision_requested"
+            )
+            await _finish_review(
+                query, outcome, "Отправлено на перерендер", "Уже в рендере"
+            )
+            return
+
+        if action is ReviewAction.CANCEL:
+            await state.clear()
+            if isinstance(query.message, Message):
+                try:
+                    await query.message.delete()
+                except AiogramError:
+                    logger.exception(
+                        "review_panel_delete_failed",
+                        extra={
+                            "event": "review_panel_delete_failed",
+                            "stage": "review",
+                            "clip_id": clip_id,
+                        },
+                    )
+            await query.answer("Отменено")
+            return
+
+        await query.answer("Неизвестное действие", show_alert=True)
+
+    @router.message(ReviewStates.awaiting_text)
+    async def review_text_handler(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        clip_id = data.get("clip_id")
+        if not clip_id or message.text is None:
+            await state.clear()
+            await message.answer("Не понял правку, переделка отменена.")
+            return
+        if message.text.startswith("/"):
+            await state.clear()
+            await message.answer("Переделка отменена.")
+            return
+        try:
+            options = await review.save_text_override(
+                clip_repository, clip_id, message.text, config=subtitles
+            )
+        except TextOverrideError as exc:
+            await message.answer(f"Правка не принята: {exc}\nПришлите текст ещё раз или /cancel.")
+            return
+        await state.clear()
+        await message.answer(
+            "Текст сохранён.",
+            reply_markup=_panel_markup(clip_id, options),
+        )
+
+    @router.message(ReviewStates.awaiting_hook)
+    async def review_hook_handler(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        clip_id = data.get("clip_id")
+        if not clip_id or message.text is None:
+            await state.clear()
+            await message.answer("Не понял хук, переделка отменена.")
+            return
+        if message.text.startswith("/"):
+            await state.clear()
+            await message.answer("Переделка отменена.")
+            return
+        hook_text = " ".join(message.text.split())
+        if len(hook_text) > MAX_HOOK_CHARS:
+            await message.answer(
+                f"Хук длиннее {MAX_HOOK_CHARS} символов, сократите и пришлите снова."
+            )
+            return
+        options = await review.save_hook(clip_repository, clip_id, hook_text)
+        await state.clear()
+        await message.answer(
+            "Хук снят." if not hook_text else "Хук сохранён.",
+            reply_markup=_panel_markup(clip_id, options),
+        )
 
     return router

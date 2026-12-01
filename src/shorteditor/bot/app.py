@@ -19,7 +19,7 @@ from pydantic import ValidationError
 from shorteditor.bot.expiry import expire_candidates
 from shorteditor.bot.handlers import create_handlers
 from shorteditor.bot.middleware import AdminOnlyMiddleware
-from shorteditor.bot.notifications import TelegramNotifier
+from shorteditor.bot.notifications import TelegramNotifier, TelegramReviewNotifier
 from shorteditor.core.config import AppConfig, ConfigManager, load_settings
 from shorteditor.core.disk import DiskGuard
 from shorteditor.core.logging import configure_logging
@@ -32,8 +32,9 @@ from shorteditor.core.scheduler import (
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.core.worker import StepHandler, Worker
 from shorteditor.pipeline.audio import FfmpegAudioExtractor
+from shorteditor.pipeline.cleanup import ClipCleaner
 from shorteditor.pipeline.download import DownloadStep, FfprobeProbe, YtDlpFetcher
-from shorteditor.pipeline.render import FfmpegRenderer, RenderStep
+from shorteditor.pipeline.render import FfmpegRenderer, RenderStep, ReviewNotifier
 from shorteditor.pipeline.transcribe import Transcriber, TranscribeStep
 from shorteditor.storage.database import initialize_database
 from shorteditor.storage.repository import ClipRepository
@@ -91,6 +92,7 @@ class BotApplication:
         self,
         repository: ClipRepository,
         config: AppConfig,
+        review_notifier: ReviewNotifier | None = None,
     ) -> dict[ClipStatus, StepHandler]:
         download = DownloadStep(
             repository,
@@ -111,6 +113,7 @@ class BotApplication:
             config.render,
             config.subtitles,
             downloads_directory=config.download.directory,
+            review_notifier=review_notifier,
         )
         return {
             ClipStatus.APPROVED: download,
@@ -141,6 +144,16 @@ class BotApplication:
 
         self.bot = Bot(settings.telegram_bot_token)
         bot = self.bot
+        notifier = TelegramNotifier(self.bot, settings.telegram_admin_id)
+        review_notifier = TelegramReviewNotifier(
+            self.bot,
+            settings.telegram_admin_id,
+            repository,
+            config.subtitles,
+        )
+        cleaner = ClipCleaner(
+            (config.download.directory, config.audio.directory, config.render.directory)
+        )
         self.dispatcher = Dispatcher()
         self.dispatcher.message.middleware(AdminOnlyMiddleware(settings.telegram_admin_id))
         self.dispatcher.callback_query.middleware(AdminOnlyMiddleware(settings.telegram_admin_id))
@@ -150,6 +163,8 @@ class BotApplication:
                 self.started_at,
                 repository,
                 config_manager=self.config_manager,
+                subtitles_config=config.subtitles,
+                cleaner=cleaner,
             )
         )
         await self.bot.set_my_commands(
@@ -165,9 +180,9 @@ class BotApplication:
             extra={"event": "bot_started", "stage": "startup"},
         )
 
-        notifier = TelegramNotifier(self.bot, settings.telegram_admin_id)
-
-        handlers: dict[ClipStatus, StepHandler] = self._pipeline_handlers(repository, config)
+        handlers: dict[ClipStatus, StepHandler] = self._pipeline_handlers(
+            repository, config, review_notifier
+        )
         if self.worker_handlers:
             handlers.update(self.worker_handlers)
         self.worker = Worker(

@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import logging
+from enum import Enum
+
+from shorteditor.core.config import SubtitlesConfig
+from shorteditor.core.statuses import ClipStatus
+from shorteditor.pipeline.cleanup import ClipCleaner
+from shorteditor.pipeline.render import build_lines
+from shorteditor.pipeline.text import TextOverrideError, validate_text_override
+from shorteditor.pipeline.transcribe import words_from_json
+from shorteditor.storage.repository import ClipRepository, RenderOptions
+
+logger = logging.getLogger(__name__)
+
+SUPPORTED_MODES = ("karaoke", "lines")
+
+
+class ReviewOutcome(str, Enum):
+    APPLIED = "applied"
+    ALREADY_PROCESSED = "already_processed"
+    NOT_FOUND = "not_found"
+    INVALID_STATE = "invalid_state"
+
+
+def effective_mode(options: RenderOptions | None, config: SubtitlesConfig) -> str:
+    if options is not None and options.subtitles_mode in SUPPORTED_MODES:
+        return str(options.subtitles_mode)
+    return config.mode
+
+
+def effective_hook_text(options: RenderOptions | None, config: SubtitlesConfig) -> str | None:
+    """The hook that will actually be burned in, or `None` when there is none."""
+    if options is not None and options.hook_text is not None:
+        return options.hook_text.strip() or None
+    if config.hook.enabled and config.hook.text.strip():
+        return config.hook.text.strip()
+    return None
+
+
+async def load_options(repository: ClipRepository, clip_id: str) -> RenderOptions:
+    return await repository.load_render_options(clip_id) or RenderOptions()
+
+
+async def ensure_text_fits_transcript(
+    repository: ClipRepository,
+    clip_id: str,
+    text: str,
+    *,
+    config: SubtitlesConfig,
+    options: RenderOptions | None = None,
+) -> str:
+    """Validate an admin rewrite against the stored timings; returns the text.
+
+    Raises :class:`TextOverrideError` when the word count does not match, so the
+    bot can explain the problem before a render is queued (SPEC §3.7).
+    """
+    normalised = validate_text_override(text)
+    payload = await repository.load_transcript(clip_id)
+    if payload is None:
+        raise TextOverrideError("У клипа нет сохранённого транскрипта.")
+    words = words_from_json(payload)
+    if not words:
+        raise TextOverrideError("Транскрипт пуст, править нечего.")
+    candidate = RenderOptions(
+        text_override=normalised,
+        subtitles_mode=(options.subtitles_mode if options else None),
+        hook_text=(options.hook_text if options else None),
+    )
+    # Dry run: exactly the pipeline the worker will execute.
+    build_lines(words, config, candidate)
+    return normalised
+
+
+async def save_text_override(
+    repository: ClipRepository,
+    clip_id: str,
+    text: str,
+    *,
+    config: SubtitlesConfig,
+) -> RenderOptions:
+    options = await load_options(repository, clip_id)
+    normalised = await ensure_text_fits_transcript(
+        repository, clip_id, text, config=config, options=options
+    )
+    updated = RenderOptions(
+        text_override=normalised,
+        subtitles_mode=options.subtitles_mode,
+        hook_text=options.hook_text,
+    )
+    await repository.save_render_options(clip_id, updated)
+    return updated
+
+
+async def toggle_karaoke(
+    repository: ClipRepository,
+    clip_id: str,
+    *,
+    config: SubtitlesConfig,
+) -> RenderOptions:
+    options = await load_options(repository, clip_id)
+    current = effective_mode(options, config)
+    updated = RenderOptions(
+        text_override=options.text_override,
+        subtitles_mode="lines" if current == "karaoke" else "karaoke",
+        hook_text=options.hook_text,
+    )
+    await repository.save_render_options(clip_id, updated)
+    return updated
+
+
+async def save_hook(
+    repository: ClipRepository,
+    clip_id: str,
+    hook_text: str | None,
+) -> RenderOptions:
+    """`None` or an empty string removes the hook."""
+    options = await load_options(repository, clip_id)
+    cleaned = " ".join((hook_text or "").split())
+    updated = RenderOptions(
+        text_override=options.text_override,
+        subtitles_mode=options.subtitles_mode,
+        hook_text=cleaned,
+    )
+    await repository.save_render_options(clip_id, updated)
+    return updated
+
+
+async def publish_clip(
+    repository: ClipRepository,
+    clip_id: str,
+    *,
+    comment: str | None = None,
+) -> ReviewOutcome:
+    """«Опубликовать»: close the review and mark the clip published.
+
+    The R2 upload is S4-01; it plugs in before this transition, so the status
+    machine already ends in `published` here (ADR D-032).
+    """
+    status = await repository.get_status(clip_id)
+    if status is None:
+        return ReviewOutcome.NOT_FOUND
+    if status is ClipStatus.PUBLISHED:
+        return ReviewOutcome.ALREADY_PROCESSED
+    if status is not ClipStatus.SENT_FOR_REVIEW:
+        return ReviewOutcome.INVALID_STATE
+
+    changed = await repository.finish_review(clip_id, ClipStatus.PUBLISHED, comment=comment)
+    if not changed:
+        return ReviewOutcome.INVALID_STATE
+    logger.warning(
+        "publish_without_upload",
+        extra={
+            "event": "publish_without_upload",
+            "stage": "review",
+            "clip_id": clip_id,
+            "reason": "R2 upload lands in S4-01",
+        },
+    )
+    return ReviewOutcome.APPLIED
+
+
+async def reject_clip(
+    repository: ClipRepository,
+    clip_id: str,
+    *,
+    comment: str | None = None,
+    cleaner: ClipCleaner | None = None,
+) -> ReviewOutcome:
+    """«Отказ»: reject this clip only, then drop its TEMP directories.
+
+    The channel is never blacklisted in v1 (SPEC §3.7).
+    """
+    status = await repository.get_status(clip_id)
+    if status is None:
+        return ReviewOutcome.NOT_FOUND
+    if status is ClipStatus.REJECTED:
+        return ReviewOutcome.ALREADY_PROCESSED
+    if status is not ClipStatus.SENT_FOR_REVIEW:
+        return ReviewOutcome.INVALID_STATE
+
+    changed = await repository.finish_review(
+        clip_id,
+        ClipStatus.REJECTED,
+        comment=comment or "rejected_at_review",
+    )
+    if not changed:
+        return ReviewOutcome.INVALID_STATE
+    if cleaner is not None:
+        cleaner(clip_id)
+    return ReviewOutcome.APPLIED
+
+
+async def request_revision(
+    repository: ClipRepository,
+    clip_id: str,
+    *,
+    comment: str | None = None,
+) -> ReviewOutcome:
+    """«Перерендерить»: queue `rendering` with the saved overrides, no new ASR."""
+    status = await repository.get_status(clip_id)
+    if status is None:
+        return ReviewOutcome.NOT_FOUND
+    if status is ClipStatus.RENDERING:
+        return ReviewOutcome.ALREADY_PROCESSED
+    if status is not ClipStatus.SENT_FOR_REVIEW:
+        return ReviewOutcome.INVALID_STATE
+
+    options = await load_options(repository, clip_id)
+    changed = await repository.request_revision(clip_id, options=options, comment=comment)
+    if not changed:
+        return ReviewOutcome.INVALID_STATE
+    return ReviewOutcome.APPLIED

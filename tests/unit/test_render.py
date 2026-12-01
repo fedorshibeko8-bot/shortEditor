@@ -20,9 +20,10 @@ from shorteditor.pipeline.render import (
     render_directory,
     resolve_fps,
 )
+from shorteditor.pipeline.text import TextOverrideError
 from shorteditor.pipeline.transcribe import TranscriptionError, Word, words_to_json
 from shorteditor.storage.database import initialize_database
-from shorteditor.storage.repository import ClipRepository
+from shorteditor.storage.repository import ClipRepository, RenderOptions
 
 
 def config(**overrides: object) -> RenderConfig:
@@ -124,6 +125,7 @@ def make_step(
     tmp_path: Path,
     *,
     render_config: RenderConfig | None = None,
+    notifier: object | None = None,
 ) -> RenderStep:
     return RenderStep(
         repository,
@@ -131,7 +133,20 @@ def make_step(
         render_config or config(directory=str(tmp_path / "rendered")),
         SubtitlesConfig(),
         downloads_directory=tmp_path / "downloads",
+        review_notifier=notifier,  # type: ignore[arg-type]
     )
+
+
+class FakeNotifier:
+    def __init__(self, *, fail_first: bool = False) -> None:
+        self.calls: list[tuple[str, Path, int]] = []
+        self.fail_first = fail_first
+
+    async def send_for_review(self, clip_id: str, video: Path, *, version: int) -> None:
+        if self.fail_first and not self.calls:
+            self.calls.append((clip_id, video, version))
+            raise RuntimeError("telegram is down")
+        self.calls.append((clip_id, video, version))
 
 
 @pytest.mark.parametrize(
@@ -249,7 +264,7 @@ async def test_step_renders_and_moves_to_review(tmp_path: Path) -> None:
     await make_step(repository, renderer, tmp_path)("clip-1")
 
     assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
-    workdir = tmp_path / "rendered" / "clip-1"
+    workdir = tmp_path / "rendered" / "clip-1" / "v1"
     assert (workdir / RENDER_FILENAME).is_file()
     ass = (workdir / ASS_FILENAME).read_text(encoding="utf-8")
     assert "Dialogue:" in ass
@@ -315,7 +330,9 @@ async def test_step_shrinks_oversized_render_until_it_fits(tmp_path: Path) -> No
     )("clip-1")
 
     assert renderer.crfs == [24]
-    assert (tmp_path / "rendered" / "clip-1" / RENDER_FILENAME).stat().st_size == 512 * 1024
+    assert (
+        tmp_path / "rendered" / "clip-1" / "v1" / RENDER_FILENAME
+    ).stat().st_size == 512 * 1024
     assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
 
 
@@ -412,3 +429,106 @@ def build_ass_for_test() -> str:
         [SubtitleLine(words=(Word(0.0, 0.5, "тест"),), text="тест")],
         SubtitlesConfig(),
     )
+
+
+@pytest.mark.asyncio
+async def test_step_notifies_reviewer_with_version_and_file(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    notifier = FakeNotifier()
+
+    await make_step(repository, FakeRenderer(), tmp_path, notifier=notifier)("clip-1")
+
+    assert len(notifier.calls) == 1
+    clip_id, video, version = notifier.calls[0]
+    assert clip_id == "clip-1"
+    assert version == 1
+    assert video == tmp_path / "rendered" / "clip-1" / "v1" / RENDER_FILENAME
+    latest = await repository.latest_render("clip-1")
+    assert latest is not None and latest.status.value == "awaiting_review"
+
+
+@pytest.mark.asyncio
+async def test_revision_creates_a_second_version_and_keeps_the_first(
+    tmp_path: Path,
+) -> None:
+    repository = await prepare_clip(tmp_path)
+    await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+    await repository.request_revision(
+        "clip-1",
+        options=RenderOptions(subtitles_mode="lines"),
+        comment="переделать",
+    )
+
+    renderer = FakeRenderer()
+    await make_step(repository, renderer, tmp_path)("clip-1")
+
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
+    first = tmp_path / "rendered" / "clip-1" / "v1" / RENDER_FILENAME
+    second = tmp_path / "rendered" / "clip-1" / "v2" / RENDER_FILENAME
+    assert first.is_file() and second.is_file()
+    versions = [record.version for record in await repository.list_renders("clip-1")]
+    assert versions == [1, 2]
+    # karaoke off in v2: no \k tags, but v1 keeps them
+    assert "\\k" in (tmp_path / "rendered" / "clip-1" / "v1" / ASS_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert "\\k" not in (
+        tmp_path / "rendered" / "clip-1" / "v2" / ASS_FILENAME
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_revision_applies_hook_and_text_override(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+    await repository.request_revision(
+        "clip-1",
+        options=RenderOptions(
+            text_override="Привет мир это новый ролик клип",
+            hook_text="СМОТРИ",
+        ),
+    )
+
+    await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+
+    ass = (tmp_path / "rendered" / "clip-1" / "v2" / ASS_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert "СМОТРИ" in ass
+    assert "новый" in ass
+    assert "тестовый" not in ass
+    record = await repository.latest_render("clip-1")
+    assert record is not None
+    assert record.hook_text == "СМОТРИ"
+
+
+@pytest.mark.asyncio
+async def test_failed_delivery_is_retried_without_rendering_again(
+    tmp_path: Path,
+) -> None:
+    repository = await prepare_clip(tmp_path)
+    notifier = FakeNotifier(fail_first=True)
+    renderer = FakeRenderer()
+
+    with pytest.raises(RuntimeError, match="telegram is down"):
+        await make_step(repository, renderer, tmp_path, notifier=notifier)("clip-1")
+
+    assert await repository.get_status("clip-1") == ClipStatus.RENDERING
+    await make_step(repository, renderer, tmp_path, notifier=notifier)("clip-1")
+
+    assert len(renderer.rendered) == 1
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
+    assert len(notifier.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_text_override_with_wrong_word_count_fails_the_step(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+    await repository.request_revision("clip-1", options=RenderOptions())
+    await repository.save_render_options(
+        "clip-1", RenderOptions(text_override="Слишком коротко")
+    )
+
+    with pytest.raises(TextOverrideError, match="слов"):
+        await make_step(repository, FakeRenderer(), tmp_path)("clip-1")

@@ -9,7 +9,7 @@ from typing import Any
 
 import aiosqlite
 
-from shorteditor.core.statuses import ClipStatus, assert_transition
+from shorteditor.core.statuses import ClipStatus, RenderStatus, assert_transition
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,67 @@ class ClipRecord:
     duration_sec: float | None
     title: str | None
     channel_login: str | None
+
+
+@dataclass(frozen=True)
+class RenderOptions:
+    """Admin overrides for the next render (moderation #2 «На переделку»).
+
+    ``None`` means "keep the configured default"; an empty ``hook_text`` means
+    "remove the hook".
+    """
+
+    text_override: str | None = None
+    subtitles_mode: str | None = None
+    hook_text: str | None = None
+
+    def is_empty(self) -> bool:
+        return (
+            self.text_override is None
+            and self.subtitles_mode is None
+            and self.hook_text is None
+        )
+
+
+@dataclass(frozen=True)
+class RenderRecord:
+    clip_id: str
+    version: int
+    status: RenderStatus
+    file_path: str | None
+    width: int | None
+    height: int | None
+    fps: str | None
+    duration_sec: float | None
+    size_bytes: int | None
+    crf: int | None
+    subtitles_mode: str | None
+    hook_text: str | None
+    comment: str | None
+
+
+_RENDER_COLUMNS = (
+    "clip_id, version, status, file_path, width, height, fps, duration_sec, "
+    "size_bytes, crf, subtitles_mode, hook_text, comment"
+)
+
+
+def _render_record(row: tuple[Any, ...]) -> RenderRecord:
+    return RenderRecord(
+        clip_id=str(row[0]),
+        version=int(row[1]),
+        status=RenderStatus(row[2]),
+        file_path=row[3],
+        width=row[4],
+        height=row[5],
+        fps=row[6],
+        duration_sec=row[7],
+        size_bytes=row[8],
+        crf=row[9],
+        subtitles_mode=row[10],
+        hook_text=row[11],
+        comment=row[12],
+    )
 
 
 class ClipRepository:
@@ -494,3 +555,290 @@ class ClipRepository:
             changed = cursor.rowcount == 1
             await db.commit()
             return changed
+
+    async def save_render_options(self, clip_id: str, options: RenderOptions) -> None:
+        """Store moderation #2 overrides applied by the next render."""
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute(
+                """
+                INSERT INTO render_options(clip_id, text_override, subtitles_mode, hook_text)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(clip_id) DO UPDATE SET
+                    text_override = excluded.text_override,
+                    subtitles_mode = excluded.subtitles_mode,
+                    hook_text = excluded.hook_text,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                """,
+                (clip_id, options.text_override, options.subtitles_mode, options.hook_text),
+            )
+            await db.commit()
+
+    async def load_render_options(self, clip_id: str) -> RenderOptions | None:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                "SELECT text_override, subtitles_mode, hook_text FROM render_options WHERE clip_id = ?",
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return RenderOptions(text_override=row[0], subtitles_mode=row[1], hook_text=row[2])
+
+    async def clear_render_options(self, clip_id: str) -> bool:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                "DELETE FROM render_options WHERE clip_id = ?",
+                (clip_id,),
+            )
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def begin_render(self, clip_id: str) -> RenderRecord:
+        """Open a new render version for the clip."""
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM renders WHERE clip_id = ?",
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+            version = int(row[0]) + 1 if row else 1
+            await db.execute(
+                "INSERT INTO renders(clip_id, version, status) VALUES (?, ?, ?)",
+                (clip_id, version, RenderStatus.RENDERING.value),
+            )
+            await db.commit()
+        return RenderRecord(
+            clip_id=clip_id,
+            version=version,
+            status=RenderStatus.RENDERING,
+            file_path=None,
+            width=None,
+            height=None,
+            fps=None,
+            duration_sec=None,
+            size_bytes=None,
+            crf=None,
+            subtitles_mode=None,
+            hook_text=None,
+            comment=None,
+        )
+
+    async def complete_render(
+        self,
+        clip_id: str,
+        version: int,
+        *,
+        file_path: str,
+        width: int,
+        height: int,
+        fps: str,
+        duration_sec: float | None,
+        size_bytes: int,
+        crf: int,
+        subtitles_mode: str,
+        hook_text: str | None,
+    ) -> bool:
+        """Record a finished render version so it can be delivered or re-used."""
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                """
+                UPDATE renders
+                SET status = ?, file_path = ?, width = ?, height = ?, fps = ?,
+                    duration_sec = ?, size_bytes = ?, crf = ?,
+                    subtitles_mode = ?, hook_text = ?
+                WHERE clip_id = ? AND version = ?
+                """,
+                (
+                    RenderStatus.RENDERED.value,
+                    file_path,
+                    width,
+                    height,
+                    fps,
+                    duration_sec,
+                    size_bytes,
+                    crf,
+                    subtitles_mode,
+                    hook_text,
+                    clip_id,
+                    version,
+                ),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def mark_render_delivered(self, clip_id: str, version: int) -> bool:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                "UPDATE renders SET status = ? WHERE clip_id = ? AND version = ?",
+                (RenderStatus.AWAITING_REVIEW.value, clip_id, version),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def latest_render(self, clip_id: str) -> RenderRecord | None:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                f"SELECT {_RENDER_COLUMNS} FROM renders WHERE clip_id = ? "
+                "ORDER BY version DESC LIMIT 1",
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+        return _render_record(row) if row is not None else None
+
+    async def list_renders(self, clip_id: str) -> list[RenderRecord]:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                f"SELECT {_RENDER_COLUMNS} FROM renders WHERE clip_id = ? ORDER BY version",
+                (clip_id,),
+            )
+            rows = await cursor.fetchall()
+        return [_render_record(row) for row in rows]
+
+    async def finish_review(
+        self,
+        clip_id: str,
+        target: ClipStatus | str,
+        *,
+        comment: str | None = None,
+    ) -> bool:
+        """Apply a moderation #2 decision (`published`/`rejected`) to the clip."""
+        target_status = ClipStatus(target)
+        if target_status not in {ClipStatus.PUBLISHED, ClipStatus.REJECTED}:
+            raise ValueError(f"unsupported review target: {target_status.value}")
+
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                "SELECT status FROM clips WHERE clip_id = ?",
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                await db.rollback()
+                return False
+
+            current_status = ClipStatus(row[0])
+            if current_status is target_status:
+                await db.rollback()
+                return True
+            if current_status is not ClipStatus.SENT_FOR_REVIEW:
+                await db.rollback()
+                return False
+
+            assert_transition(current_status, target_status)
+            await db.execute(
+                """
+                UPDATE clips
+                SET status = ?,
+                    rejection_reason = CASE WHEN ? IS NULL THEN rejection_reason ELSE ? END,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE clip_id = ?
+                """,
+                (target_status.value, comment, comment, clip_id),
+            )
+            await db.execute(
+                """
+                UPDATE renders
+                SET status = ?, comment = ?
+                WHERE clip_id = ?
+                  AND version = (SELECT MAX(version) FROM renders WHERE clip_id = ?)
+                """,
+                (target_status.value, comment, clip_id, clip_id),
+            )
+            await db.execute(
+                """
+                INSERT INTO events(clip_id, status, stage, event_type, payload_json)
+                VALUES (?, ?, ?, 'status_transition', ?)
+                """,
+                (
+                    clip_id,
+                    target_status.value,
+                    target_status.value,
+                    json.dumps(
+                        {
+                            "from": current_status.value,
+                            "to": target_status.value,
+                            "comment": comment,
+                        }
+                    ),
+                ),
+            )
+            await db.commit()
+            return True
+
+    async def request_revision(
+        self,
+        clip_id: str,
+        *,
+        options: RenderOptions,
+        comment: str | None = None,
+    ) -> bool:
+        """Store overrides and send the clip back to `rendering` without ASR.
+
+        `sent_for_review -> revision -> rendering` happens in one transaction so a
+        crash can never leave the clip in `revision`, which no worker step owns.
+        """
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                "SELECT status FROM clips WHERE clip_id = ?",
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None or ClipStatus(row[0]) is not ClipStatus.SENT_FOR_REVIEW:
+                await db.rollback()
+                return False
+
+            assert_transition(ClipStatus.SENT_FOR_REVIEW, ClipStatus.REVISION)
+            assert_transition(ClipStatus.REVISION, ClipStatus.RENDERING)
+
+            await db.execute(
+                """
+                INSERT INTO render_options(clip_id, text_override, subtitles_mode, hook_text)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(clip_id) DO UPDATE SET
+                    text_override = excluded.text_override,
+                    subtitles_mode = excluded.subtitles_mode,
+                    hook_text = excluded.hook_text,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                """,
+                (clip_id, options.text_override, options.subtitles_mode, options.hook_text),
+            )
+            await db.execute(
+                """
+                UPDATE clips
+                SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE clip_id = ?
+                """,
+                (ClipStatus.RENDERING.value, clip_id),
+            )
+            await db.execute(
+                """
+                UPDATE renders
+                SET status = ?, comment = ?
+                WHERE clip_id = ?
+                  AND version = (SELECT MAX(version) FROM renders WHERE clip_id = ?)
+                """,
+                (RenderStatus.REVISION.value, comment, clip_id, clip_id),
+            )
+            for source, target in (
+                (ClipStatus.SENT_FOR_REVIEW, ClipStatus.REVISION),
+                (ClipStatus.REVISION, ClipStatus.RENDERING),
+            ):
+                await db.execute(
+                    """
+                    INSERT INTO events(clip_id, status, stage, event_type, payload_json)
+                    VALUES (?, ?, ?, 'status_transition', ?)
+                    """,
+                    (
+                        clip_id,
+                        target.value,
+                        target.value,
+                        json.dumps(
+                            {"from": source.value, "to": target.value, "comment": comment}
+                        ),
+                    ),
+                )
+            await db.commit()
+            return True
