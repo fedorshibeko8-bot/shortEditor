@@ -1,4 +1,3 @@
-#!/usr/bin/env python
 """Offline demo: run one clip end-to-end without Telegram, Twitch or R2.
 
 Usage:
