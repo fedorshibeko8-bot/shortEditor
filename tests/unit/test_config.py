@@ -64,7 +64,7 @@ def test_config_defaults_match_example_values() -> None:
     assert config.logging.backups == 5
     assert config.transcribe.model == "medium"
     assert config.transcribe.llm_normalize.enabled is False
-    assert config.subtitles.font_size == 68
+    assert config.subtitles.font_size == 48
     assert config.subtitles.margin_v_percent == 60
     assert config.render.fit == "contain"
     assert config.render.fps == "auto"

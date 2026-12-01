@@ -108,7 +108,7 @@ class SubtitleHookConfig(BaseModel):
 
     enabled: bool = False
     text: str = ""
-    font_size: int = 56
+    font_size: int = 40
     position_y_percent: int = 12
 
 
@@ -122,7 +122,7 @@ class SubtitlesConfig(BaseModel):
     mode: str = "karaoke"
     font_family: str = "Montserrat ExtraBold"
     font_fallback: str = "Inter Black"
-    font_size: int = 68
+    font_size: int = 48
     primary_color: str = "&H00FFFFFF"
     karaoke_highlight_color: str = ""
     outline_color: str = "&H00000000"

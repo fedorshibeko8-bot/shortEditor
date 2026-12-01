@@ -205,7 +205,7 @@ def test_subtitles_config_defaults_match_spec() -> None:
     config = SubtitlesConfig()
 
     assert config.mode == "karaoke"
-    assert config.font_size == 68
+    assert config.font_size == 48
     assert config.outline_px == 5
     assert 55 <= config.margin_v_percent <= 65
     assert config.max_lines == 2

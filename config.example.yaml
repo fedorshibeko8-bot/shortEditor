@@ -58,7 +58,7 @@ subtitles:
   mode: karaoke              # karaoke (слово-за-словом, \k) | lines (fallback)
   font_family: Montserrat ExtraBold
   font_fallback: Inter Black
-  font_size: 68
+  font_size: 48
   primary_color: "&H00FFFFFF"
   karaoke_highlight_color: ""   # цвет уже пропетых слов; пусто = как primary_color
   outline_color: "&H00000000"
@@ -73,7 +73,7 @@ subtitles:
   hook:
     enabled: false
     text: ""                 # либо задаётся админом при переделке
-    font_size: 56
+    font_size: 40
     position_y_percent: 12
 
 render:
