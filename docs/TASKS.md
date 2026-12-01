@@ -4,7 +4,7 @@
 Правила ведения — в `AGENTS.md` §3–§5. Здесь только статусы и факты; обсуждения — в `docs/DECISIONS.md`.
 
 **Легенда статусов:** `todo` · `in_progress` · `blocked` · `review` · `done`
-**Последнее обновление:** 2026-11-30 · S3-06 (рендер одним проходом) готова; следующая задача S3-07.
+**Последнее обновление:** 2026-12-01 · S3-07 (модерация №2 и переделка) готова; следующая задача S3-08.
 
 ---
 
@@ -15,10 +15,10 @@
 | 0. Каркас репозитория | 4 | 4 | 0 | 0 | 0 |
 | 1. Каркас приложения | 8 | 8 | 0 | 0 | 0 |
 | 2. Парсер | 5 | 5 | 0 | 0 | 0 |
-| 3. Конвейер | 10 | 6 | 0 | 0 | 4 |
+| 3. Конвейер | 10 | 7 | 0 | 0 | 3 |
 | 4. Публикация | 4 | 0 | 0 | 0 | 4 |
 | 5. Доработки | 4 | 0 | 0 | 0 | 4 |
-| **Итого** | **35** | **23** | **0** | **0** | **12** |
+| **Итого** | **35** | **24** | **0** | **0** | **11** |
 
 ---
 
@@ -288,15 +288,15 @@
   - [x] `fps: auto`, не выше 60, с допустимым даунсемплом исходника 60 fps до 30 по конфигу
 
 ### S3-07 · Модерация №2 и переделка
-- status: in_progress
+- status: done
 - owner: agent (WorkBuddy), 2026-12-01
 - depends on: S3-06, S1-04
-- area: `src/shorteditor/bot/handlers/review.py`
+- area: `src/shorteditor/bot/handlers.py`, `src/shorteditor/bot/review.py`, `src/shorteditor/bot/cards.py`, `src/shorteditor/pipeline/render.py`, `src/shorteditor/pipeline/cleanup.py`
 - acceptance:
-  - [ ] отправка видео + кнопки «Опубликовать»/«На переделку»/«Отказ»
-  - [ ] переделка: правка текста субтитров, karaoke on/off, хук → `rendering` без повторной транскрипции
-  - [ ] отказ → `rejected`, TEMP удаляется, автор не банится
-  - [ ] версии рендера сохраняются
+  - [x] отправка видео + кнопки «Опубликовать»/«На переделку»/«Отказ»
+  - [x] переделка: правка текста субтитров, karaoke on/off, хук → `rendering` без повторной транскрипции
+  - [x] отказ → `rejected`, TEMP удаляется, автор не банится
+  - [x] версии рендера сохраняются
 
 ### S3-08 · Обработка ошибок конвейера
 - status: todo
@@ -463,4 +463,5 @@
 2026-11-30 · S3-04 · agent (OpenCode) · добавлен `pipeline/text.py`: `SubtitleLine` с таймкодами исходных слов, `normalize_word`, `remove_fillers` (включая многословные «как бы»), `collapse_repeats` (подряд идущие повторы/заикания), `split_into_lines` (жадно по словам, лимиты 25 символов / 6 слов, длинное слово остаётся отдельной строкой) и `postprocess`; филлеры вынесены в `subtitles.fillers` с дефолтным списком и шаблоном конфига; таймкоды не сдвигаются, эмодзи и дефисы не ломаются · проверено: 240 pytest passed локально, Ruff без замечаний, разбор `config.example.yaml`, 239 passed + 1 skipped в `python:3.11-slim` · не проверено: качество филлеров на живой русской речи · следующий шаг: S3-05 (генератор `.ass`)
 2026-11-30 · S3-05 · agent (OpenCode) · добавлен `pipeline/subtitles.py`: `format_ass_time` (`h:mm:ss.cc`), `sanitize_text` (вырезает эмодзи/символы вне шрифта, схлопывает пробелы), `escape_text` (нейтрализует `{ } \`), `group_lines` (до `max_lines` строк в одном событии через `\N`), `build_ass` (Script Info + стили Default/Hook + Dialogue; karaoke `\k` по словам, режим `lines` без тегов, `\an5\pos(540,1152)` из `margin_v_percent`, uppercase, хук отдельным слоем) и `write_ass`; добавлен `subtitles.karaoke_highlight_color` (пусто = как primary) · проверено: 260 pytest passed локально, Ruff без замечаний, сгенерированный `.ass` прогнан через ffmpeg/libass · не проверено: визуальные метрики на реальном кадре, прогон в `python:3.11-slim` · следующий шаг: S3-06 (рендер одним проходом)
 2026-11-30 · S3-06 · agent (OpenCode) · добавлен `pipeline/render.py`: `FfmpegRenderer` (ffprobe fps, один проход `filter_complex`: split → scale-cover + crop + gblur/boxblur → scale-contain → overlay → `ass=`, libx264/crf/AAC/faststart, cwd = каталог клипа, чтобы имя `.ass` не экранировать), `resolve_fps` (auto ≤ 60, даунсемпл 60→30 по `downsample_60fps_to_30`), `RenderStep` (`rendering`: transcript → `postprocess` → `build_ass` → рендер → сжатие crf+4 до 2 раз при превышении `max_size_mb` → `sent_for_review`), `run_command` получил `cwd`; шаг зарегистрирован в `BotApplication`; в `render` добавлены `directory`, `ffmpeg_binary`, `ffprobe_binary`, `timeout_seconds`, `downsample_60fps_to_30` · проверено: 288 pytest passed локально, включая реальный рендер 1-секундного синтетического клипа (1080×1920, 30 fps, ffmpeg 9.0.2), Ruff без замечаний · не проверено: живой Twitch-клип, качество картинки/субтитров на реальном кадре, время рендера 30–60 с клипа на 2 vCPU, прогон в `python:3.11-slim` · следующий шаг: S3-07 (модерация №2 и переделка)
+2026-12-01 · S3-07 · agent (WorkBuddy) · модерация №2: `bot/cards.py` (`ReviewAction`, клавиатура «Опубликовать/На переделку/Отказ» + панель переделки, `parse_review_callback`, подпись с версией и размером), `bot/notifications.py` (`TelegramReviewNotifier.send_for_review`: видео, документ при >50 МБ), `bot/review.py` (решения `publish_clip`/`reject_clip`/`request_revision`, переключение karaoke, установка/снятие хука, проверка правки текста по числу слов), `bot/handlers.py` (callback-роутер `review:*` и FSM `ReviewStates` для ввода текста/хука), `pipeline/cleanup.py` (`ClipCleaner` с защитой от выхода за пределы каталога), `pipeline/render.py` (версии `data/rendered/<clip_id>/v<N>/`, применение `RenderOptions`, переиспользование неотправленного рендера, вызов `ReviewNotifier`), `pipeline/text.py` (`override_lines`, `validate_text_override`), `storage/repository.py` (`RenderOptions`/`RenderRecord`, `save/load/clear_render_options`, `begin_render`/`complete_render`/`mark_render_delivered`/`latest_render`/`list_renders`, `finish_review`, атомарный `request_revision`), миграция v4 (`render_options`) · ADR D-035…D-037 · проверено: 331 pytest passed локально (два полных прогона подряд, +43 новых теста), Ruff без замечаний, `compileall` на Python 3.12, импорт `shorteditor.bot.app` · не проверено: живой Telegram (отправка видео, кнопки, FSM-ввод), реальный рендер второй версии на клипе, прогон в `python:3.11-slim` и Docker (демон не запущен), загрузка в R2 (S4-01) · следующий шаг: S3-08 (обработка ошибок конвейера)
 ```

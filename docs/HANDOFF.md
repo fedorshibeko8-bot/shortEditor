@@ -1,8 +1,8 @@
 # HANDOFF — текущее состояние проекта
 
-**Обновлено:** 2026-11-30
-**Обновил:** agent (OpenCode)
-**Ветка:** `task/S3-06-render` (от `main`); PR ещё не открыт
+**Обновлено:** 2026-12-01
+**Обновил:** agent (WorkBuddy)
+**Ветка:** `task/S3-07-review` (от `main`); PR ещё не открыт
 
 ## 1. Что это за проект
 
@@ -15,120 +15,78 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 |---|---|
 | CR-001, S0-04, S1-01…S1-08 | **done** |
 | Этап 2 «Парсер» (S2-01…S2-05) | **done**, этап закрыт |
-| S3-01 — Скачивание клипа | **done**, PR [#3](https://github.com/fedorshibeko8-bot/shortEditor/pull/3) смержен в `main` (`b1fb860`) |
-| S3-02 — Извлечение аудио | **done**, смержено в `main` (PR [#4](https://github.com/fedorshibeko8-bot/shortEditor/pull/4)) |
-| S3-03 — Транскрипция | **done**, смержено в `main` (merge `6d789a6`), CI зелёный |
-| S3-04 — Постобработка текста | **done**, смержено в `main` (merge `2733b42`), CI зелёный |
-| S3-05 — Генератор `.ass` | **done**, смержено в `main` (merge `45c6069`), CI зелёный |
-| S3-06 — Рендер одним проходом | **done**, ветка `task/S3-06-render` (PR ещё не открыт) |
-| Этап 3 «Конвейер» | начат: 6 из 10 задач |
-| S3-07 и далее | не начаты |
-| Тесты / lint | **288 passed** локально (Python 3.15.2), Ruff без замечаний |
-| CI на PR #3 | **зелёный** (`Ruff and pytest (Python 3.11)`, 25 s) |
-| Docker-образ | **собран и проверен** (2026-11-30): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass`/libass, `Montserrat ExtraBold`, `import shorteditor.pipeline.download` |
+| S3-01 — Скачивание клипа | **done**, смержено в `main` |
+| S3-02 — Извлечение аудио | **done**, смержено в `main` |
+| S3-03 — Транскрипция | **done**, смержено в `main` |
+| S3-04 — Постобработка текста | **done**, смержено в `main` |
+| S3-05 — Генератор `.ass` | **done**, смержено в `main` |
+| S3-06 — Рендер одним проходом | **done**, смержено в `main` (`2ac36ed`) |
+| S3-07 — Модерация №2 и переделка | **done**, ветка `task/S3-07-review`, PR не открыт |
+| Этап 3 «Конвейер» | 7 из 10 задач |
+| S3-08…S3-10 | не начаты |
+| Тесты / lint | **331 passed** локально (Python 3.15.2), Ruff без замечаний |
+| Схема БД | **v4** (`render_options`) |
+| Docker-образ | **не пересобирался** в этой сессии: демон Docker не запущен |
 
-## 3. Что добавлено в S3-01…S3-06
+## 3. Что добавлено в S3-07
 
-- `src/shorteditor/pipeline/render.py` (S3-06):
-  - `resolve_fps` — `fps: auto` наследует исходник до 60; `downsample_60fps_to_30` включает 30 для 60-fps исходников; явное число из конфига имеет приоритет;
-  - `build_filter_graph` — `split` → blur-копия на весь кадр (`scale` cover + `crop` + `gblur`/`boxblur`) → исходник целиком (`scale` contain) → `overlay` → `ass=subtitles.ass`; при выключенном blur — `pad` чёрным;
-  - `build_render_command` / `build_shrink_command` — чистые функции, тестируются без ffmpeg;
-  - `FfmpegRenderer` — `ffprobe` fps, один проход ffmpeg (`libx264`, preset/crf/audio из конфига, `+faststart`), повторное сжатие `crf += 4` на готовом файле;
-  - `RenderStep` — `rendering`: транскрипт из БД → `postprocess` → `.ass` → рендер → контроль `max_size_mb` → `sent_for_review`;
-  - файлы: `data/rendered/<clip_id>/render.mp4` и `subtitles.ass`.
-- `RenderConfig`: `directory`, `ffmpeg_binary`, `ffprobe_binary`, `timeout_seconds`, `downsample_60fps_to_30` (добавлены в `config.example.yaml`).
-- `run_command` принимает `cwd` — ffmpeg запускается из каталога клипа, поэтому `ass=subtitles.ass` не требует экранирования пути.
+Модерация №2 и переделка. Сквозной конвейер теперь доходит до решения админа.
 
-- `src/shorteditor/pipeline/subtitles.py` (S3-05):
-  - `format_ass_time` — `h:mm:ss.cc` с округлением до сантисекунд;
-  - `sanitize_text` / `prepare_text` / `escape_text` — вырезают эмодзи и глифы вне шрифта, схлопывают пробелы, нейтрализуют `{ } \` (ASS не умеет их экранировать надёжно);
-  - `group_lines` — пачки до `max_lines` строк, внутри события строки разделяются `\N`;
-  - `build_ass` — `[Script Info]` с `PlayResX/Y`, стили `Default` и (при хуке) `Hook`, события `Dialogue`; karaoke-режим ставит `{\kNN}` перед каждым словом, `lines` — обычный текст; позиция `\an5\pos(540,1152)` из `margin_v_percent`, хук — слой 1 с `\an8`;
-  - `write_ass` — UTF-8-запись с созданием каталога.
-- `SubtitlesConfig.karaoke_highlight_color` — цвет уже пропетых слов (пусто = `primary_color`), добавлен в `config.example.yaml`.
-
-- `src/shorteditor/pipeline/text.py` (S3-04):
-  - `SubtitleLine(words, text)` с `start`/`end` из первого и последнего слова;
-  - `normalize_word` — сравнение без регистра, пунктуации и пробелов;
-  - `remove_fillers` — удаляет одиночные и многословные филлеры («как бы»), остальные слова сохраняют исходные таймкоды;
-  - `collapse_repeats` — убирает подряд идущие повторы/заикания, оставляя первое слово;
-  - `split_into_lines` — жадное разбиение по границам слов с лимитами `max_chars_per_line` (25) и `max_words_per_line` (6); слово длиннее лимита остаётся отдельной строкой, дефисы и эмодзи не разрезаются;
-  - `postprocess(words, ...)` — филлеры → повторы → строки.
-- `SubtitlesConfig.fillers` — настраиваемый список филлеров (дефолт в `core.config.DEFAULT_FILLERS`), добавлен в `config.example.yaml`.
-
-- `src/shorteditor/pipeline/transcribe.py` (S3-03):
-  - `Word(start, end, text)`, `SegmentQuality(start, end, avg_logprob, no_speech_prob)`, `Transcription(words, segments)`;
-  - `TranscriptionProvider` — асинхронный интерфейс `transcribe(audio, *, model, language, initial_prompt, word_timestamps)`, подменяется stub'ом в тестах;
-  - `FasterWhisperProvider` — ленивый импорт `faster_whisper`, кеш моделей по имени, `device`/`compute_type` из конфига; сам ASR выполняется в `asyncio.to_thread`;
-  - `Transcriber.transcribe(audio) -> list[Word]` — ровно один fallback `medium → large-v3` по триггеру §3.4 (менее 5 слов, >30 % сегментов с `avg_logprob < -1.0`, >30 % с `no_speech_prob > 0.6`, распознанная речь < 30 % длительности аудио); повторный провал → `TranscriptionError`;
-  - `glossary` применяется к тексту слов без изменения таймкодов; `initial_prompt` и язык уходят в провайдер;
-  - `words_to_json`/`words_from_json` — формат `transcript_json`;
-  - `TranscribeStep` — worker-шаг `transcribing`: берёт готовый WAV из `data/audio/<clip_id>/`, при отсутствии извлекает из `data/downloads/<clip_id>/source.mp4`, переиспользует сохранённый транскрипт без повторного ASR, сохраняет `transcript_json` и переводит клип в `rendering`.
-- `ClipRepository.save_transcript` / `load_transcript` — чтение и запись `clips.transcript_json`.
-- `TranscribeConfig` дополнен `device` (cpu) и `compute_type` (int8); `faster-whisper` вынесен в extra `asr`, Dockerfile ставит `.[asr]`, поэтому локальная установка на Python 3.15 не требует ctranslate2.
-- `run_command` теперь запускает процессы с `stdin=DEVNULL`: в этой среде наследованный невалидный stdin давал нестабильный `WinError 6/50` при spawn (проявлялось в тестах ffmpeg/таймаута).
-- `tests/unit/test_transcribe.py` — 20 тестов: конфиг, fallback (один раз, пороги, тот же fallback-модель), glossary, JSON, WAV, провайдер с fake-моделью, шаг worker'а и хранение транскрипта.
-
-- `src/shorteditor/pipeline/audio.py` (S3-02):
-  - `FfmpegAudioExtractor` — `ffmpeg -hide_banner -loglevel error -nostdin -y -i <mp4> -vn -ac 1 -ar 16000 -c:a pcm_s16le <wav>`;
-  - `audio_path(directory, clip_id)` — детерминированный `data/audio/<clip_id>/audio.wav`;
-  - после запуска проверяется RIFF/WAVE-заголовок, 1 канал и 16 кГц; при любой ошибке файл удаляется;
-  - шаг **пока библиотечный**: статус `transcribing` общий для извлечения аудио и ASR, поэтому в worker он подключается вместе с S3-03.
-- `src/shorteditor/core/config.py` — секция `audio`: `directory`, `ffmpeg_binary`, `timeout_seconds` (120); добавлена в `config.example.yaml`.
-- `tests/unit/test_audio.py` — 11 тестов, включая интеграционный с настоящим ffmpeg (пропускается, если бинарника нет).
-
-- `src/shorteditor/pipeline/download.py`:
-  - `ClipFetcher` / `VideoProbe` — Protocol-интерфейсы, чтобы подменять внешние бинарники заглушками;
-  - `YtDlpFetcher` — `yt-dlp --no-playlist --no-progress --no-part --no-warnings -f "best[ext=mp4]/best" -o <path> <url>`; ненулевой код возврата или отсутствие файла → `DownloadError` с хвостом stderr;
-  - `FfprobeProbe` — один вызов `ffprobe` в JSON-режиме: требует непустой список видео-потоков и положительную `format.duration`;
-  - `run_command` — `asyncio.create_subprocess_exec` + `wait_for`, по таймауту процесс убивается, наружу уходит `DownloadError`;
-  - `DownloadStep` — шаг worker'а: `approved` → `downloading`, загрузка (или повторное использование уже валидного файла при возобновлении), `downloading` → `transcribing`.
-- Рабочий каталог — `data/downloads/<clip_id>/source.mp4`; при **любой** ошибке каталог клипа удаляется целиком, чтобы следующая попытка начиналась с чистого листа.
-- Ретраи не дублируются внутри шага: их считает worker (`attempt_count`, `queue.max_attempts` = 3), а шаг восстанавливается из статуса `downloading`. Терминальный `failed` и уведомление админу — как раньше, в `core/worker.py`.
-- `src/shorteditor/core/config.py` — новая секция `download`: `directory`, `timeout_seconds` (300), `yt_dlp_binary`, `ffprobe_binary`, `ffprobe_timeout_seconds` (30). Секция добавлена и в `config.example.yaml`.
-- `src/shorteditor/storage/repository.py` — `ClipRecord` и `get_clip()` (нужны `clip_url` и текущий статус). Миграций не потребовалось.
-- `pyproject.toml` — зависимость `yt-dlp>=2024.1,<2027` (в образ попадает через `pip install .`).
-- `src/shorteditor/bot/app.py` — `BotApplication._pipeline_handlers()` собирает `DownloadStep` и `TranscribeStep` и регистрирует их для `approved`/`downloading` и `transcribing`; worker стартует **всегда**, а `worker_handlers` из аргументов переопределяют встроенные.
+- `src/shorteditor/bot/review.py` (новый):
+  - `publish_clip` / `reject_clip` / `request_revision` — единственные входы для решений админа, работают только из `sent_for_review`; повторное решение идемпотентно (`ALREADY_PROCESSED`), чужая стадия — `INVALID_STATE`;
+  - `reject_clip` вызывает `ClipCleaner` (TEMP клипа) и **не** банит автора — в v1 чёрного списка каналов на отказ нет;
+  - `toggle_karaoke`, `save_hook`, `save_text_override` — опции переделки; `ensure_text_fits_transcript` делает «сухой прогон» того же пайплайна, что и рендер, поэтому правка с неверным числом слов отклоняется **до** постановки в очередь;
+  - `effective_mode` / `effective_hook_text` — разрешение «опция → конфиг».
+- `src/shorteditor/pipeline/cleanup.py` (новый): `clip_directory` (защита от `..` и разделителей), `ClipCleaner` — удаляет только `<root>/<clip_id>` в `downloads`/`audio`/`rendered`, ошибки `OSError` логирует и продолжает. S4-02 расширит это до периодической очистки.
+- `src/shorteditor/pipeline/text.py`: `MAX_TEXT_OVERRIDE_CHARS` (1000), `TextOverrideError`, `validate_text_override` (нормализация пробелов + лимит), `override_lines` — переносит новый текст на таймкоды постобработанных слов; при несовпадении числа слов бросает ошибку (таймкоды не «досочиняются», SPEC §3.7).
+- `src/shorteditor/pipeline/render.py`:
+  - `render_version_directory(config, clip_id, version)` → `data/rendered/<clip_id>/v<N>/` (внутри `render.mp4` + `subtitles.ass`);
+  - `effective_subtitles_config` (режим, хук) и `build_lines` (postprocess + необязательная правка текста) — чистые функции;
+  - `RenderStep` принимает `review_notifier` (протокол `send_for_review(clip_id, video, *, version)`), сам рендерит версию, пишет метаданные в `renders`, **отправляет ролик, и только потом** переводит клип в `sent_for_review`;
+  - `_undelivered_render` переиспользует готовую версию, если отправка упала: повторный заход не запускает ffmpeg;
+  - `_fit_size` теперь возвращает `(path, crf)`, итоговый crf пишется в `renders`.
+- `src/shorteditor/bot/cards.py`: `ReviewAction` (publish/revise/reject/karaoke/text/hook/clearhook/apply/cancel), `build_review_keyboard`, `build_revision_keyboard` (метки отражают текущее состояние), `parse_review_callback`, `format_review_caption`; `callback_data` ограничен 64 байтами — длинный `clip_id` падает с понятной ошибкой.
+- `src/shorteditor/bot/notifications.py`: `TelegramReviewNotifier` — `send_video` с подписью и клавиатурой; файл > 50 МБ уходит документом с предупреждением.
+- `src/shorteditor/bot/handlers.py`: роутер `review:*` и FSM `ReviewStates` (`awaiting_text`, `awaiting_hook`); текст/хук вводятся сообщением, `/cancel` или команда отменяют; неверный текст не сбрасывает состояние, чтобы можно было прислать снова.
+- `src/shorteditor/storage/repository.py`: `RenderOptions`, `RenderRecord`, `save/load/clear_render_options`, `begin_render` (версия = MAX+1), `complete_render`, `mark_render_delivered`, `latest_render`, `list_renders`, `finish_review` (published/rejected + комментарий в версию), `request_revision` (`sent_for_review → revision → rendering` одной транзакцией).
+- `src/shorteditor/storage/database.py`: миграция **v4** — таблица `render_options`; маркер v3 теперь пишется явно (раньше версия 3 подразумевалась).
+- `src/shorteditor/core/statuses.py`: `RenderStatus` — шкала версии рендера, отдельная от `ClipStatus`.
+- `src/shorteditor/bot/app.py`: собирает `TelegramReviewNotifier` и `ClipCleaner`, передаёт их в `RenderStep` и `create_handlers`.
+- Тесты: `tests/unit/test_review.py` (12), `tests/unit/test_cleanup.py` (10), плюс новые кейсы в `test_render.py`, `test_cards.py`, `test_text.py`, `test_storage.py`.
 
 ## 4. Что НЕ проверено
 
-- Реальные `yt-dlp` (2026.11.23) и `ffprobe` (ffmpeg 9.0.2) проверены вручную: публичный MP4 скачан через `YtDlpFetcher` (2,8 МБ, 5,76 с) и принят `FfprobeProbe`, а заведомо битый файл отвергнут самим ffprobe. Живой клип именно с Twitch не скачивался — проверена общая цепочка, не экстрактор Twitch.
-- Docker-образ собран и проверен 2026-11-30 (`shorteditor:dev`): `yt-dlp 2026.11.23`, `ffprobe 5.1.9`, фильтр `ass` (libass), `fc-match "Montserrat ExtraBold"` резолвится в `Montserrat-ExtraBold.ttf`, `import shorteditor.pipeline.download` проходит, запуск без env — `exit 1` с перечнем переменных.
-- Тесты в контейнере: `python:3.11-slim` (копия дерева с `chmod 644` для `.py` из-за артефакта bind-mount) → Ruff чистый, `287 passed + 1 skipped` (интеграционные тесты ffmpeg пропущены — в slim-образе нет бинарников). Локально — 288 passed.
-- S3-05: сгенерированный `.ass` прогнан через `ffmpeg -vf ass=...` (libass, ffmpeg 9.0.2) без ошибок парсинга; как выглядят строки на реальном кадре и не перекрывает ли хук субтитры — не смотрели.
-- S3-06: реальный рендер проверен на синтетическом 1-секундном клипе 320×240/30 fps: выход 1080×1920, 30 fps, файл валиден; живой Twitch-клип 30–60 с не рендерился, время и качество на 2 vCPU неизвестны. Команда сжатия `crf+4` проверена только stub-рендерером, не реальным ffmpeg.
-- Извлечение аудио проверено только на синтетическом сэмпле (1 с синуса); живой клип Twitch не обрабатывался.
-- Живой клип именно с Twitch не скачивался; проверена общая цепочка yt-dlp → ffprobe, а не экстрактор Twitch.
-- Живой Telegram (polling, карточки, кнопки), как и раньше, не проверялся.
-- S3-03: реальная модель faster-whisper не запускалась (модели не скачивались, `faster-whisper` ставится extra `asr`), качество распознавания и время на 2 vCPU неизвестны; fallback проверен только stub-провайдером.
-- S3-04: список филлеров и правило схлопывания повторов проверены на синтетике; на живой русской речи (слова-паразиты, оговорки) не калибровались, ложные удаления возможны.
-- Образ с `.[asr]` не пересобирался: установка faster-whisper/ctranslate2 в Dockerfile добавлена, но фактическая сборка и размер образа не проверены.
-- Сквозной конвейер доходит до `sent_for_review`: worker обрабатывает `approved`/`downloading`/`transcribing`/`rendering`; дальше клип ждёт модерацию №2 (S3-07), поэтому готовое видео в Telegram не отправляется и публикации нет.
-- `data/downloads/` не чистится после успешного рендера/публикации — очистка появится вместе с публикацией (S4-02), до этого каталог растёт.
+- **Живой Telegram не проверялся**: отправка видео, кнопки модерации №2, FSM-ввод текста и хука, удаление панели переделки. Логика решений покрыта unit-тестами на уровне репозитория, но не через aiogram.
+- **Вторая версия рендера на реальном клипе** не проверялась: версии, применение правки текста/хука/karaoke проверены stub-рендерером, не ffmpeg.
+- **Docker-образ не пересобирался** (демон Docker не запущен в этой сессии). CI на GitHub (Python 3.11) прогонится при открытии PR — это единственная проверка на 3.11.
+- `python:3.11-slim` локально не прогонялся; проверены Python 3.15.2 (тесты) и `compileall` на 3.12 (синтаксис).
+- **Загрузки в R2 нет**: «Опубликовать» ставит `published` без выгрузки (ADR D-037). До S4-01 `published` означает «одобрено, ждёт выгрузки».
+- **Версии не удаляются**: старые `v1…vN` остаются на диске до S4-02.
+- Повторная отправка ролика после сбоя между отправкой и сменой статуса может дать дубль сообщения (переход выполняется после отправки — ADR D-036).
+- Живой клип Twitch, реальный ASR, качество субтитров на кадре и время рендера на 2 vCPU — как и раньше, не проверялись.
+- Флейк окружения: `tests/unit/test_storage.py::test_repository_does_not_double_process_claim` (два параллельных `BEGIN IMMEDIATE`) иногда падает с `attempt to write a readonly database` при полном прогоне. Воспроизводится и без изменений S3-07, отдельно и в повторных прогонах проходит; связан с песочницей/Windows, не с кодом.
 
 ## 5. Следующий шаг
 
-**S3-07 · Модерация №2 и переделка** (`src/shorteditor/bot/handlers/review.py`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-07 и история), затем `docs/SPEC.md` §3.7 и `docs/ARCHITECTURE.md`. Нужно: после `rendering` → `sent_for_review` отправить админу готовый ролик с кнопками «Опубликовать» / «На переделку» / «Отказ»; переделка — правка текста субтитров (≤ 1000 символов, число слов должно совпадать с транскриптом), karaoke on/off, хук; после правки — `revision` → `rendering` без повторного ASR (транскрипт уже в `clips.transcript_json`); отказ → `rejected`; версии рендера сохраняются. Учесть, что `RenderStep` сейчас пишет `data/rendered/<clip_id>/render.mp4` и перезаписывает его — для версий понадобится суффикс/каталог.
+**S3-08 · Обработка ошибок конвейера** (`src/shorteditor/pipeline/`, `src/shorteditor/core/`) — первая свободная задача. Открыть `docs/TASKS.md` (карточка S3-08), затем `docs/SPEC.md` §3.4/§3.9 и `core/worker.py`. Нужно: любой шаг → до 3 попыток, затем `failed` + уведомление с текстом ошибки; ошибка не блокирует очередь; integration-тесты «падает скачивание» и «падает рендер». Учесть: ретраи уже считает worker (`attempt_count`, `queue.max_attempts`), шаги должны оставаться идемпотентными при повторном заходе — как `DownloadStep` (переиспользует файл) и `RenderStep` (переиспользует неотправленную версию).
 
 ## 6. Окружение этой сессии
 
 - Windows, рабочий каталог `C:\Users\Lenovo\Desktop\shortEditor`.
-- Python 3.15.2, без `.venv`; пакет не установлен, тесты идут через `pythonpath = ["src"]` из `pyproject.toml`. Прод-образ и CI — Python 3.11.
-- Docker Desktop + Engine 29.9.3 работает; образ `python:3.11-slim` доступен.
-- ⚠️ Артефакт Windows bind-mount: в контейнере с примонтированным рабочим каталогом Ruff падает с `EXE002` (все файлы выглядят исполняемыми). Обход: `cp -r /src/. /app/ && find /app -type f -name '*.py' -exec chmod 644 {} +`, затем `pip install -q --no-cache-dir '.[test,dev]'`, `python -m ruff check .`, `python -m pytest -q`.
-- Локально есть `ffmpeg`/`ffprobe` (интеграционный тест аудио не пропускается); `yt-dlp` и `faster-whisper` локально не установлены — тесты используют stub'ы, ASR ставится extra `asr`.
-- ⚠️ `pwsh` в этой среде периодически не спавнится: `Отказано в доступе (os error 5)`; команду нужно просто повторить. Из-за невалидного наследуемого stdin `asyncio.create_subprocess_exec` иногда падал с `WinError 6/50` — поэтому `run_command` запускает процессы с `stdin=DEVNULL`.
-- GitHub Copilot CLI недоступен: `Access denied by policy settings`; задачи ведутся вручную агентом OpenCode.
+- Python для тестов: `py -3.15` (3.15.2) — в нём стоят зависимости и `ruff 0.17.3`. `python` в PATH указывает на 3.13.12 **без** зависимостей, поэтому запускать так: `py -3.15 -m pytest`, `py -3.15 -m ruff check .`.
+- ⚠️ Песочница блокирует массовое удаление (>50 файлов) в конце прогона pytest, из-за этого пропадает итоговая строка `N passed`. Признак успеха — код возврата 0 и отсутствие `F`/`E` в выводе. `--basetemp` **внутри репозитория** ломает прогон целиком (песочница удаляет каталог при старте) — задавать временный каталог вне проекта.
+- Docker Desktop установлен (Engine 29.9.3), но демон не запущен: `docker ps` → `dockerDesktopLinuxEngine ... cannot find the file`. Для проверки образа нужно сначала поднять Docker Desktop.
+- Локально есть `ffmpeg`/`ffprobe`; `yt-dlp` и `faster-whisper` локально не установлены.
 - `gh` авторизован как `fedorshibeko8-bot`, push в `fedorshibeko8-bot/shortEditor` работает.
 
 ## 7. Как проверить, что проект «жив»
 
-```powershell
-python -m pytest
-python -m ruff check .
+```bash
+py -3.15 -m pytest -q
+py -3.15 -m ruff check .
 ```
 
-Ожидаемо: `288 passed`, Ruff без замечаний.
+Ожидаемо: 331 тест без падений (итоговая строка может не напечататься — см. §6), Ruff без замечаний.
 
 ---
 
@@ -136,6 +94,6 @@ _Шаблон для следующего обновления (не удаля�
 ```
 Обновлено: <дата> · <агент> · ветка <branch>
 Сделано: <ID> — <кратко>
-Осталось: <ID> — с чего продолжить, какой файл открыть первым
+Осталось: <ID> — с чего продолжить, какой файл открывать первым
 Блокеры: <...>
 ```
