@@ -74,7 +74,10 @@ python scripts/demo_run.py       # тестовый клип, рендер и в
 python scripts/demo_run.py --input my_clip.mp4 --decision publish
 python scripts/demo_run.py --mode lines --hook "СМОТРИ ДО КОНЦА"
 python scripts/demo_run.py --text "Свой текст субтитров на весь клип"
+python scripts/demo_run.py --asr real          # настоящий faster-whisper вместо заглушки
 ```
+
+`--asr real` требует extra `[asr]` (`pip install -e '.[asr]'`) и скачает модель `medium` (~1.5 ГБ) при первом запуске. На Python 3.15 `onnxruntime` колеса не имеет — для реального ASR используйте Python 3.11–3.13 (проверено на 3.12: клип 26 с распознан за ~20 с, 58 слов).
 
 Что заменено заглушками: Twitch-парсер (клип берётся из файла), `yt-dlp` (файл копируется), faster-whisper (`demo/scripted_asr.py`), Telegram (карточка печатается в консоль), R2 (публикация только меняет статус). Всё остальное — настоящий код: SQLite, машина статусов, извлечение аудио, генератор `.ass`, ffmpeg-рендер, версии и модерация №2. Артефакты складываются в `data/demo/` и в git не попадают.
 

@@ -33,6 +33,7 @@ class DemoOptions:
     mode: str | None = None
     hook: str | None = None
     decision: str = "ask"
+    asr: str = "scripted"
     seconds: float = 12.0
     config: AppConfig | None = None
 
@@ -62,6 +63,14 @@ def load_demo_config(workdir: Path) -> AppConfig:
             ),
         }
     )
+
+
+def _build_transcriber(options: DemoOptions, config: AppConfig) -> Transcriber:
+    if options.asr == "real":
+        return Transcriber(config.transcribe)
+    if options.asr != "scripted":
+        raise ValueError(f"unsupported asr mode: {options.asr}")
+    return Transcriber(config.transcribe, provider=ScriptedProvider(options.text))
 
 
 async def _unique_clip_id(repository: ClipRepository, base: str) -> str:
@@ -107,9 +116,7 @@ async def run_demo(
     await repository.transition(clip_id, ClipStatus.TRANSCRIBING)
     printer(f"[1/4] клип «{clip_id}» подготовлен: {staged}")
 
-    transcriber = Transcriber(
-        config.transcribe, provider=ScriptedProvider(options.text)
-    )
+    transcriber = _build_transcriber(options, config)
     await TranscribeStep(
         repository,
         FfmpegAudioExtractor(config.audio),
@@ -117,7 +124,10 @@ async def run_demo(
         audio_directory=config.audio.directory,
         downloads_directory=config.download.directory,
     )(clip_id)
-    printer("[2/4] аудио извлечено, транскрипт записан (ASR заменён скриптом)")
+    printer(
+        "[2/4] аудио извлечено, транскрипт записан "
+        + ("(faster-whisper)" if options.asr == "real" else "(ASR заменён скриптом)")
+    )
 
     if options.mode is not None or options.hook is not None:
         await repository.save_render_options(

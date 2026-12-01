@@ -21,6 +21,7 @@ from shorteditor.pipeline.transcribe import (
     apply_glossary,
     build_provider,
     fallback_reasons,
+    load_wav_samples,
     wav_duration,
     words_from_json,
     words_to_json,
@@ -214,12 +215,50 @@ def test_build_provider_rejects_unknown_backend() -> None:
         build_provider(config(provider="groq"))
 
 
+def test_load_wav_samples_returns_16khz_mono_float32(tmp_path: Path) -> None:
+    audio = tmp_path / "audio.wav"
+    with wave.open(str(audio), "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(16_000)
+        stream.writeframes(b"\x00\x40" * 16_000)  # constant 0.5 amplitude
+
+    samples = load_wav_samples(audio)
+
+    assert samples.shape == (16_000,)
+    assert samples.dtype.name == "float32"
+    assert samples[0] == pytest.approx(0.5, abs=1e-4)
+
+
+def test_load_wav_samples_rejects_wrong_format(tmp_path: Path) -> None:
+    with pytest.raises(TranscriptionError, match="needs 16000"):
+        load_wav_samples(make_wav(tmp_path / "8k.wav", rate=8_000))
+
+    stereo = tmp_path / "stereo.wav"
+    with wave.open(str(stereo), "wb") as stream:
+        stream.setnchannels(2)
+        stream.setsampwidth(2)
+        stream.setframerate(16_000)
+        stream.writeframes(b"\x00\x00" * 320)
+    with pytest.raises(TranscriptionError, match="expected 1ch/16bit"):
+        load_wav_samples(stereo)
+
+    empty = tmp_path / "empty.wav"
+    with wave.open(str(empty), "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(16_000)
+    with pytest.raises(TranscriptionError, match="no samples"):
+        load_wav_samples(empty)
+
+
 def test_faster_whisper_provider_maps_segments_and_words(tmp_path: Path) -> None:
     from shorteditor.pipeline.transcribe import FasterWhisperProvider
 
     class FakeModel:
-        def transcribe(self, audio: str, **kwargs: object) -> tuple[list[object], object]:
-            assert audio.endswith("audio.wav")
+        def transcribe(self, audio: object, **kwargs: object) -> tuple[list[object], object]:
+            assert getattr(audio, "dtype", None) is not None, "whisper expects samples"
+            assert getattr(audio, "shape", (0,))[0] == 16_000
             assert kwargs["language"] == "ru"
             assert kwargs["word_timestamps"] is True
             segment = SimpleNamespace(

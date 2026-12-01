@@ -8,7 +8,7 @@ import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from shorteditor.core.config import TranscribeConfig
 from shorteditor.core.statuses import ClipStatus
@@ -16,11 +16,15 @@ from shorteditor.pipeline.audio import AudioError, audio_path
 from shorteditor.pipeline.download import SOURCE_FILENAME
 from shorteditor.storage.repository import ClipRepository
 
+if TYPE_CHECKING:
+    import numpy as np
+
 FALLBACK_MIN_WORDS = 5
 FALLBACK_MAX_AVG_LOGPROB = -1.0
 FALLBACK_MAX_NO_SPEECH = 0.6
 FALLBACK_MAX_BAD_SEGMENT_RATIO = 0.3
 FALLBACK_MIN_SPEECH_RATIO = 0.3
+WHISPER_SAMPLE_RATE = 16000
 
 
 class TranscriptionError(RuntimeError):
@@ -113,7 +117,7 @@ class FasterWhisperProvider:
         word_timestamps: bool,
     ) -> Transcription:
         segments, _info = self._model(model).transcribe(  # type: ignore[attr-defined]
-            str(audio),
+            load_wav_samples(audio),
             language=language,
             initial_prompt=initial_prompt or None,
             word_timestamps=word_timestamps,
@@ -141,6 +145,37 @@ def _optional_float(value: object) -> float | None:
         return float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
+
+
+def load_wav_samples(audio: Path) -> np.ndarray:
+    """Decode the extracted WAV into float32 samples whisper can consume.
+
+    faster-whisper would normally decode the file itself through PyAV, but
+    PyAV 19 dropped the `metadata_errors` argument that every faster-whisper
+    release up to 1.2.x still passes, so any path input raises TypeError.
+    Handing over samples keeps the working audio decode path.
+    """
+    import numpy as np
+
+    try:
+        with wave.open(str(audio), "rb") as stream:
+            rate = stream.getframerate()
+            channels = stream.getnchannels()
+            width = stream.getsampwidth()
+            frames = stream.readframes(stream.getnframes())
+    except (OSError, EOFError, wave.Error) as exc:
+        raise TranscriptionError(f"cannot read WAV {audio}: {exc}") from exc
+    if rate != WHISPER_SAMPLE_RATE:
+        raise TranscriptionError(
+            f"WAV {audio} is {rate} Hz, whisper needs {WHISPER_SAMPLE_RATE} Hz"
+        )
+    if channels != 1 or width != 2:
+        raise TranscriptionError(
+            f"WAV {audio} is {channels}ch/{width * 8}bit, expected 1ch/16bit"
+        )
+    if not frames:
+        raise TranscriptionError(f"WAV {audio} has no samples")
+    return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
 
 def wav_duration(audio: Path) -> float:

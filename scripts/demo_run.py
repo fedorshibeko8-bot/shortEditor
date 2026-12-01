@@ -32,6 +32,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="ask",
         help="решение модерации №2; ask — спрашивать в консоли",
     )
+    parser.add_argument(
+        "--asr",
+        choices=["scripted", "real"],
+        default="scripted",
+        help="scripted — текст-заглушка; real — faster-whisper (нужен extra [asr])",
+    )
     parser.add_argument("--seconds", type=float, default=12.0, help="длина тестового клипа")
     parser.add_argument("--db", default="data/shorteditor.db")
     parser.add_argument("--workdir", default="data/demo")
@@ -47,6 +53,7 @@ def main(argv: list[str] | None = None) -> int:
         workdir=Path(args.workdir),
         database_path=Path(args.db),
         decision=args.decision,
+        asr=args.asr,
         seconds=args.seconds,
         mode=args.mode,
         hook=args.hook,

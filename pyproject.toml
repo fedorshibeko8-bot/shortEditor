@@ -21,10 +21,16 @@ dependencies = [
 [project.optional-dependencies]
 asr = [
   "faster-whisper>=1.1,<2",
+  "numpy>=1.26",
+  # faster-whisper imports requests for model download but does not declare it,
+  # and huggingface_hub>=1 no longer pulls it in transitively.
+  "requests>=2.31,<3",
 ]
 test = [
   "pytest>=8,<10",
   "pytest-asyncio>=1,<2",
+  # the ASR sample loader is covered by unit tests without the full asr extra
+  "numpy>=1.26",
 ]
 dev = [
   "ruff>=0.11,<1",
