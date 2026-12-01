@@ -288,8 +288,8 @@
   - [x] `fps: auto`, не выше 60, с допустимым даунсемплом исходника 60 fps до 30 по конфигу
 
 ### S3-07 · Модерация №2 и переделка
-- status: todo
-- owner: —
+- status: in_progress
+- owner: agent (WorkBuddy), 2026-12-01
 - depends on: S3-06, S1-04
 - area: `src/shorteditor/bot/handlers/review.py`
 - acceptance:
