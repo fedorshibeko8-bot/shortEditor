@@ -5,7 +5,7 @@ parser:
   http_timeout_seconds: 10
   http_max_attempts: 3
   poll_interval_minutes: 15
-  lookback_hours: 24
+  lookback_hours: 168        # окно поиска: неделя (168 ч); было 24 ч
   # Жёсткое ограничение ТЗ: берём только клипы не длиннее 60 секунд
   max_duration_seconds: 60
   min_duration_seconds: 5

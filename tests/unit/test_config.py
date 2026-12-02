@@ -54,6 +54,7 @@ def test_config_defaults_match_example_values() -> None:
     assert config.parser.http_max_attempts == 3
     assert config.parser.candidate_ttl_scan_minutes == 10
     assert config.parser.max_duration_seconds == 60
+    assert config.parser.lookback_hours == 168
     assert config.parser.candidate_ttl_hours == 24
     assert config.queue.max_concurrent_renders == 1
     assert config.queue.claim_ttl_minutes == 15

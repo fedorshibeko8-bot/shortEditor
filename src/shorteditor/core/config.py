@@ -34,7 +34,8 @@ class ParserConfig(BaseModel):
     http_timeout_seconds: float = Field(default=10, ge=1)
     http_max_attempts: int = Field(default=3, ge=1, le=5)
     poll_interval_minutes: int = 15
-    lookback_hours: int = 24
+    # Окно поиска клипов: неделя (заказчик, 2026-12-02). Раньше было 24 ч.
+    lookback_hours: int = 168
     max_duration_seconds: int = Field(default=60, ge=1, le=60)
     min_duration_seconds: int = Field(default=5, ge=1)
     min_views: int = Field(default=100, ge=0)
