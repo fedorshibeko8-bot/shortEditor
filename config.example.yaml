@@ -56,13 +56,14 @@ transcribe:
 subtitles:
   format: ass
   mode: karaoke              # karaoke (слово-за-словом, \k) | lines (fallback)
-  font_family: Montserrat ExtraBold
-  font_fallback: Inter Black
+  font_family: Roboto Medium   # см. assets/fonts; имя должно совпадать с файлом
+  font_fallback: Roboto
+  fonts_dir: assets/fonts      # libass подхватывает TTF через fontsdir, без установки в систему
   font_size: 48
   primary_color: "&H00FFFFFF"
   karaoke_highlight_color: ""   # цвет уже пропетых слов; пусто = как primary_color
   outline_color: "&H00000000"
-  outline_px: 5
+  outline_px: 1              # минимальная обводка (0 = без обводки)
   shadow_px: 0
   placement: below_video     # below_video (под исходником, на размытом фоне) | percent
   margin_v_percent: 60       # только для placement: percent — вертикальный центр блока, 55–65 %

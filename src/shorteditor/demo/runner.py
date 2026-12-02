@@ -137,7 +137,7 @@ async def run_demo(
     reviewer = ConsoleReviewer(printer)
     render = RenderStep(
         repository,
-        FfmpegRenderer(config.render),
+        FfmpegRenderer(config.render, fonts_dir=Path(config.subtitles.fonts_dir)),
         config.render,
         config.subtitles,
         downloads_directory=config.download.directory,

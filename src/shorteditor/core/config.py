@@ -120,13 +120,16 @@ class SubtitlesConfig(BaseModel):
 
     format: str = "ass"
     mode: str = "karaoke"
-    font_family: str = "Montserrat ExtraBold"
-    font_fallback: str = "Inter Black"
+    font_family: str = "Roboto Medium"
+    font_fallback: str = "Roboto"
+    # Папка со шрифтами, которые libass подхватит через `fontsdir`; путь
+    # считается от рабочего каталога процесса (корень проекта).
+    fonts_dir: str = "assets/fonts"
     font_size: int = 48
     primary_color: str = "&H00FFFFFF"
     karaoke_highlight_color: str = ""
     outline_color: str = "&H00000000"
-    outline_px: int = 5
+    outline_px: int = 1
     shadow_px: int = 0
     # `below_video` кладёт субтитры на размытый фон под исходником, `percent`
     # ставит их по `margin_v_percent` (старое поведение и фолбэк для

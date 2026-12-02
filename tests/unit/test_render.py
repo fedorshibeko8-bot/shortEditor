@@ -19,6 +19,7 @@ from shorteditor.pipeline.render import (
     build_render_command,
     build_shrink_command,
     contained_bounds,
+    fonts_dir_argument,
     parse_frame_rate,
     parse_probe_output,
     render_directory,
@@ -266,6 +267,26 @@ def test_filter_graph_supports_boxblur_pad_and_fps() -> None:
         fps=None,
     )
     assert "boxblur=12:1" in box
+
+
+def test_filter_graph_passes_project_fonts_directory() -> None:
+    graph = build_filter_graph(config(), fps=None, fonts_dir="../fonts")
+
+    assert "[base]ass=subtitles.ass:fontsdir=../fonts[vout]" in graph
+
+
+def test_fonts_dir_argument_is_relative_to_version_directory(tmp_path: Path) -> None:
+    fonts = tmp_path / "assets" / "fonts"
+    fonts.mkdir(parents=True)
+    workdir = tmp_path / "rendered" / "clip-1" / "v1"
+    workdir.mkdir(parents=True)
+
+    assert fonts_dir_argument(fonts, workdir) == "../../../assets/fonts"
+
+
+def test_fonts_dir_argument_skips_missing_directory(tmp_path: Path) -> None:
+    assert fonts_dir_argument(None, tmp_path) is None
+    assert fonts_dir_argument(tmp_path / "missing", tmp_path) is None
 
 
 def test_render_command_encodes_vertical_video(tmp_path: Path) -> None:

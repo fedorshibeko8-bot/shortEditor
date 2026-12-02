@@ -16,6 +16,7 @@ RUN fc-cache -f
 
 COPY pyproject.toml ./
 COPY src ./src
+COPY assets ./assets
 RUN pip install --no-cache-dir ".[asr]"
 
 RUN groupadd --gid 1000 app \

@@ -174,9 +174,36 @@ def subtitle_center_y(
     return preferred
 
 
-def build_filter_graph(config: RenderConfig, *, fps: int | None) -> str:
+def fonts_dir_argument(fonts_dir: Path | None, workdir: Path) -> str | None:
+    """Path for the `fontsdir` option of the `ass` filter, `None` when unused.
+
+    ffmpeg runs with `cwd` = version directory, so the font path is passed
+    relative to it: that keeps the filtergraph free of Windows drive letters and
+    of the escaping they would need.
+    """
+    if fonts_dir is None or not fonts_dir.is_dir():
+        return None
+    try:
+        relative = os.path.relpath(fonts_dir.resolve(), workdir)
+    except ValueError:  # different drives on Windows
+        relative = str(fonts_dir.resolve())
+    value = Path(relative).as_posix()
+    if ":" in value:
+        value = value.replace(":", r"\:")
+    return value
+
+
+def build_filter_graph(
+    config: RenderConfig,
+    *,
+    fps: int | None,
+    fonts_dir: str | None = None,
+) -> str:
     """Blurred full-frame copy + untouched source (contain) + burned-in subtitles."""
     width, height = config.width, config.height
+    subtitle_filter = f"ass={ASS_FILENAME}"
+    if fonts_dir is not None:
+        subtitle_filter = f"ass={ASS_FILENAME}:fontsdir={fonts_dir}"
     chains: list[str] = []
     if config.background_blur.enabled:
         blur = config.background_blur
@@ -201,9 +228,9 @@ def build_filter_graph(config: RenderConfig, *, fps: int | None) -> str:
         )
     if fps is not None:
         chains.append(f"[base]fps={fps}[fpsv]")
-        chains.append(f"[fpsv]ass={ASS_FILENAME}[vout]")
+        chains.append(f"[fpsv]{subtitle_filter}[vout]")
     else:
-        chains.append(f"[base]ass={ASS_FILENAME}[vout]")
+        chains.append(f"[base]{subtitle_filter}[vout]")
     return ";".join(chains)
 
 
@@ -213,6 +240,7 @@ def build_render_command(
     config: RenderConfig,
     *,
     fps: int | None,
+    fonts_dir: str | None = None,
 ) -> list[str]:
     return [
         config.ffmpeg_binary,
@@ -224,7 +252,7 @@ def build_render_command(
         "-i",
         str(source),
         "-filter_complex",
-        build_filter_graph(config, fps=fps),
+        build_filter_graph(config, fps=fps, fonts_dir=fonts_dir),
         "-map",
         "[vout]",
         "-map",
@@ -320,8 +348,9 @@ def _command_failure(action: str, result: CommandResult) -> RenderError:
 class FfmpegRenderer:
     """One-pass ffmpeg renderer: blur background, contain source, burn `ass=`."""
 
-    def __init__(self, config: RenderConfig) -> None:
+    def __init__(self, config: RenderConfig, *, fonts_dir: Path | None = None) -> None:
         self.config = config
+        self.fonts_dir = fonts_dir
 
     async def probe(self, source: Path) -> SourceInfo:
         result = await run_command(
@@ -350,8 +379,15 @@ class FfmpegRenderer:
         absolute_source = Path(source).resolve()
         absolute_output = Path(output).resolve()
         absolute_output.parent.mkdir(parents=True, exist_ok=True)
+        fonts = fonts_dir_argument(self.fonts_dir, absolute_output.parent)
         result = await run_command(
-            build_render_command(absolute_source, absolute_output, self.config, fps=fps),
+            build_render_command(
+                absolute_source,
+                absolute_output,
+                self.config,
+                fps=fps,
+                fonts_dir=fonts,
+            ),
             self.config.timeout_seconds,
             cwd=absolute_output.parent,
         )
