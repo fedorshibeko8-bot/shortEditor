@@ -47,7 +47,10 @@ def test_format_card_escapes_all_user_text_and_includes_safe_link() -> None:
     assert "&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt;" in caption
     assert "A &amp; B" in caption
     assert "&quot;Game&quot;" in caption
-    assert '<a href="https://clips.twitch.tv/clip-1">Ссылка на клип</a>' in caption
+    assert (
+        '<a href="https://clips.twitch.tv/clip-1">https://clips.twitch.tv/clip-1</a>'
+        in caption
+    )
 
 
 def test_format_card_omits_unsafe_link_and_formats_duration_and_views() -> None:
@@ -62,7 +65,7 @@ def test_format_card_omits_unsafe_link_and_formats_duration_and_views() -> None:
     assert "Длительность: 60 сек" in caption
     assert "Просмотры: 1 234 567" in caption
     assert "javascript:" not in caption
-    assert "Ссылка на клип" not in caption
+    assert "Клип:" not in caption
 
 
 def test_format_card_accepts_only_http_and_https_links() -> None:
@@ -91,6 +94,22 @@ def test_build_keyboard_has_exact_callback_data() -> None:
         "✅ Одобрить",
         "❌ Отклонить",
     ]
+    assert len(keyboard.inline_keyboard) == 1
+
+
+def test_build_keyboard_adds_twitch_link_button() -> None:
+    keyboard = build_keyboard("clip-1", clip_url="https://clips.twitch.tv/clip-1")
+
+    link_row = keyboard.inline_keyboard[1]
+    assert [button.text for button in link_row] == ["🎬 Открыть на Twitch"]
+    assert link_row[0].url == "https://clips.twitch.tv/clip-1"
+    assert link_row[0].callback_data is None
+
+
+def test_build_keyboard_skips_unsafe_link() -> None:
+    keyboard = build_keyboard("clip-1", clip_url="javascript:alert(1)")
+
+    assert len(keyboard.inline_keyboard) == 1
 
 
 @pytest.mark.parametrize(
@@ -152,6 +171,7 @@ async def test_send_candidate_sends_card_then_marks_sent(tmp_path) -> None:
     assert [
         button.callback_data for button in keyboard.inline_keyboard[0]
     ] == ["clip:approve:clip-1", "clip:reject:clip-1"]
+    assert keyboard.inline_keyboard[1][0].url == "https://clips.twitch.tv/clip-1"
     assert await repository.get_status("clip-1") == ClipStatus.SENT_TO_ADMIN
     async with aiosqlite.connect(database_path) as db:
         cursor = await db.execute(

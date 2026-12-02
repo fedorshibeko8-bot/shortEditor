@@ -49,8 +49,11 @@ def format_card(card: CandidateCard) -> str:
     duration = min(60, max(0, int(card.duration_sec)))
     views = f"{card.views:,}".replace(",", " ")
     safe_url = _safe_clip_url(card.clip_url)
+    # URL itself is the link text: the admin can copy it or tap it, and it stays
+    # readable when Telegram strips formatting on forward.
     link = (
-        f'\n<a href="{html.escape(safe_url, quote=True)}">Ссылка на клип</a>'
+        f'\nКлип: <a href="{html.escape(safe_url, quote=True)}">'
+        f"{html.escape(safe_url)}</a>"
         if safe_url is not None
         else ""
     )
@@ -64,23 +67,27 @@ def format_card(card: CandidateCard) -> str:
     )
 
 
-def build_keyboard(clip_id: str) -> InlineKeyboardMarkup:
+def build_keyboard(clip_id: str, *, clip_url: str | None = None) -> InlineKeyboardMarkup:
     if not clip_id or ":" in clip_id:
         raise ValueError("clip_id must be non-empty and contain no colons")
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="✅ Одобрить",
-                    callback_data=f"clip:{Decision.APPROVE.value}:{clip_id}",
-                ),
-                InlineKeyboardButton(
-                    text="❌ Отклонить",
-                    callback_data=f"clip:{Decision.REJECT.value}:{clip_id}",
-                ),
-            ]
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="✅ Одобрить",
+                callback_data=f"clip:{Decision.APPROVE.value}:{clip_id}",
+            ),
+            InlineKeyboardButton(
+                text="❌ Отклонить",
+                callback_data=f"clip:{Decision.REJECT.value}:{clip_id}",
+            ),
         ]
-    )
+    ]
+    safe_url = _safe_clip_url(clip_url) if clip_url else None
+    if safe_url is not None:
+        rows.append(
+            [InlineKeyboardButton(text="🎬 Открыть на Twitch", url=safe_url)]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def parse_callback(data: str) -> tuple[Decision, str] | None:
@@ -109,7 +116,7 @@ async def send_candidate(
         photo=card.thumbnail_url,
         caption=caption,
         parse_mode="HTML",
-        reply_markup=build_keyboard(card.clip_id),
+        reply_markup=build_keyboard(card.clip_id, clip_url=card.clip_url),
     )
     registered = await repository.mark_sent_to_admin(
         card.clip_id,
