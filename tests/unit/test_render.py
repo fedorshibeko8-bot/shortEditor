@@ -14,12 +14,16 @@ from shorteditor.pipeline.render import (
     FfmpegRenderer,
     RenderError,
     RenderStep,
+    SourceInfo,
     build_filter_graph,
     build_render_command,
     build_shrink_command,
+    contained_bounds,
     parse_frame_rate,
+    parse_probe_output,
     render_directory,
     resolve_fps,
+    subtitle_center_y,
 )
 from shorteditor.pipeline.text import TextOverrideError
 from shorteditor.pipeline.transcribe import TranscriptionError, Word, words_to_json
@@ -63,19 +67,23 @@ class FakeRenderer:
         self,
         *,
         fps: float = 30.0,
+        width: int = 1920,
+        height: int = 1080,
         size: int = 4096,
         shrink_size: int = 1024,
         fail: Exception | None = None,
     ) -> None:
         self.fps = fps
+        self.width = width
+        self.height = height
         self.size = size
         self.shrink_size = shrink_size
         self.fail = fail
         self.rendered: list[int | None] = []
         self.crfs: list[int] = []
 
-    async def probe_fps(self, source: Path) -> float:
-        return self.fps
+    async def probe(self, source: Path) -> SourceInfo:
+        return SourceInfo(fps=self.fps, width=self.width, height=self.height)
 
     async def render(self, source: Path, output: Path, *, fps: int | None) -> Path:
         self.rendered.append(fps)
@@ -170,6 +178,62 @@ def test_resolve_fps(
     expected: int | None,
 ) -> None:
     assert resolve_fps(source_fps, config(**overrides)) == expected
+
+
+def test_contained_bounds_centers_source_by_aspect() -> None:
+    # 16:9 in a 1080x1920 frame: full width, 608 px tall, centred.
+    assert contained_bounds(1080, 1920, 2560, 1440) == (656, 1264)
+    # 4:5 source is still wider than the frame, so it fits by width.
+    assert contained_bounds(1080, 1920, 1080, 1350) == (285, 1635)
+    # vertical source fills the frame completely.
+    assert contained_bounds(1080, 1920, 1080, 1920) == (0, 1920)
+    # unknown geometry must not crash the render.
+    assert contained_bounds(1080, 1920, 0, 0) == (0, 1920)
+
+
+def test_subtitle_center_y_places_block_under_wide_source() -> None:
+    subs = SubtitlesConfig()
+    render_config = config()
+
+    center = subtitle_center_y(subs, render_config, SourceInfo(30.0, 2560, 1440))
+
+    # video ends at y=1264, gap is 656 px tall, so the block sits inside it
+    assert center is not None
+    assert 1264 < center < 1920
+    assert center == 1592
+
+
+def test_subtitle_center_y_keeps_block_above_bottom_edge() -> None:
+    subs = SubtitlesConfig()
+    center = subtitle_center_y(subs, config(), SourceInfo(30.0, 1080, 1350))
+
+    # 4:5 source leaves only 285 px: the block is clamped, not pushed off-frame
+    assert center is not None
+    half = round(subs.font_size * 1.2 * subs.max_lines / 2)
+    assert center + half <= 1920 - subs.bottom_margin_px
+
+
+def test_subtitle_center_y_falls_back_for_vertical_source() -> None:
+    assert subtitle_center_y(SubtitlesConfig(), config(), SourceInfo(30.0, 1080, 1920)) is None
+    assert (
+        subtitle_center_y(
+            SubtitlesConfig(placement="percent"), config(), SourceInfo(30.0, 2560, 1440)
+        )
+        is None
+    )
+
+
+def test_parse_probe_output_reads_size_and_rate() -> None:
+    payload = '{"streams": [{"width": 2560, "height": 1440, "r_frame_rate": "60/1"}]}'
+    info = parse_probe_output(payload)
+
+    assert (info.width, info.height) == (2560, 1440)
+    assert info.fps == pytest.approx(60.0)
+
+    with pytest.raises(RenderError, match="cannot parse"):
+        parse_probe_output("not json")
+    with pytest.raises(RenderError, match="no frame size"):
+        parse_probe_output('{"streams": [{"r_frame_rate": "30/1"}]}')
 
 
 def test_filter_graph_blurs_background_and_keeps_source_contain() -> None:
@@ -403,7 +467,9 @@ async def test_ffmpeg_renderer_produces_vertical_video(tmp_path: Path) -> None:
     await renderer.render(source, output, fps=30)
 
     assert output.is_file() and output.stat().st_size > 0
-    assert await renderer.probe_fps(output) == pytest.approx(30.0, abs=0.1)
+    info = await renderer.probe(output)
+    assert info.fps == pytest.approx(30.0, abs=0.1)
+    assert (info.width, info.height) == (1080, 1920)
     probe = await run_command(
         [
             FFPROBE,

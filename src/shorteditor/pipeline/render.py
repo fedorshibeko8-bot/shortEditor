@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -18,16 +20,29 @@ RENDER_FILENAME = "render.mp4"
 ASS_FILENAME = "subtitles.ass"
 MAX_FPS = 60
 SUPPORTED_SUBTITLE_MODES = frozenset({"karaoke", "lines"})
+# Ниже этого зазора под исходником субтитры не помещаются без наезда на видео,
+# и мы откатываемся к `margin_v_percent`.
+MIN_BELOW_VIDEO_GAP_PX = 120
+LINE_HEIGHT_RATIO = 1.2
 
 
 class RenderError(RuntimeError):
     """The clip could not be rendered into a valid vertical video."""
 
 
+@dataclass(frozen=True, slots=True)
+class SourceInfo:
+    """What the renderer needs to know about the source to lay out the frame."""
+
+    fps: float
+    width: int = 0
+    height: int = 0
+
+
 class VideoRenderer(Protocol):
     """Replaceable ffmpeg backend; tests use a stub that writes a dummy file."""
 
-    async def probe_fps(self, source: Path) -> float: ...
+    async def probe(self, source: Path) -> SourceInfo: ...
 
     async def render(self, source: Path, output: Path, *, fps: int | None) -> Path: ...
 
@@ -107,6 +122,55 @@ def resolve_fps(source_fps: float, config: RenderConfig) -> int | None:
     if config.downsample_60fps_to_30 and source_fps >= 59:
         return 30
     return None
+
+
+def contained_bounds(
+    frame_width: int,
+    frame_height: int,
+    source_width: int,
+    source_height: int,
+) -> tuple[int, int]:
+    """Top and bottom edge of a `contain`-scaled source inside the vertical frame."""
+    if source_width <= 0 or source_height <= 0:
+        return 0, frame_height
+    if source_width * frame_height >= source_height * frame_width:
+        scaled_height = round(frame_width * source_height / source_width)
+    else:
+        scaled_height = frame_height
+    scaled_height = max(1, min(scaled_height, frame_height))
+    top = (frame_height - scaled_height) // 2
+    return top, top + scaled_height
+
+
+def subtitle_center_y(
+    config: SubtitlesConfig,
+    render_config: RenderConfig,
+    source: SourceInfo,
+    *,
+    block_lines: int | None = None,
+) -> int | None:
+    """Vertical centre for the subtitle block, `None` to use `margin_v_percent`.
+
+    With `placement: below_video` the block sits on the blurred background under
+    the source. When the source is tall enough that no usable gap is left
+    (vertical clips), the caller falls back to the percentage position.
+    """
+    if config.placement != "below_video":
+        return None
+    frame_height = render_config.height
+    _top, bottom = contained_bounds(
+        render_config.width, frame_height, source.width, source.height
+    )
+    available = frame_height - bottom
+    if available < MIN_BELOW_VIDEO_GAP_PX:
+        return None
+    lines = max(1, block_lines or config.max_lines)
+    half = round(config.font_size * LINE_HEIGHT_RATIO * lines / 2)
+    highest = frame_height - config.bottom_margin_px - half
+    lowest = bottom + config.gap_px + half
+    if lowest > highest:
+        return None
+    return min(max(bottom + available // 2, lowest), highest)
 
 
 def build_filter_graph(config: RenderConfig, *, fps: int | None) -> str:
@@ -227,6 +291,25 @@ def parse_frame_rate(payload: str) -> float:
     return fps
 
 
+def parse_probe_output(payload: str) -> SourceInfo:
+    """Read `width`/`height`/`r_frame_rate` out of ffprobe JSON output."""
+    try:
+        streams = json.loads(payload)["streams"]
+        stream = streams[0]
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        raise RenderError(f"cannot parse ffprobe output: {payload[:200]!r}") from exc
+    try:
+        width = int(stream["width"])
+        height = int(stream["height"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RenderError(f"ffprobe reported no frame size: {payload[:200]!r}") from exc
+    return SourceInfo(
+        fps=parse_frame_rate(str(stream.get("r_frame_rate") or "")),
+        width=width,
+        height=height,
+    )
+
+
 def _command_failure(action: str, result: CommandResult) -> RenderError:
     tail = (result.stderr or result.stdout).strip().splitlines()[-3:]
     detail = " | ".join(line.strip() for line in tail) or f"exit code {result.returncode}"
@@ -239,7 +322,7 @@ class FfmpegRenderer:
     def __init__(self, config: RenderConfig) -> None:
         self.config = config
 
-    async def probe_fps(self, source: Path) -> float:
+    async def probe(self, source: Path) -> SourceInfo:
         result = await run_command(
             [
                 self.config.ffprobe_binary,
@@ -248,16 +331,16 @@ class FfmpegRenderer:
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=r_frame_rate",
+                "stream=width,height,r_frame_rate",
                 "-of",
-                "default=nw=1:nk=1",
+                "json",
                 str(source),
             ],
             self.config.timeout_seconds,
         )
         if result.returncode != 0:
             raise _command_failure("ffprobe", result)
-        return parse_frame_rate(result.stdout)
+        return parse_probe_output(result.stdout)
 
     async def render(self, source: Path, output: Path, *, fps: int | None) -> Path:
         # ffmpeg runs with cwd = output.parent so `ass=subtitles.ass` needs no
@@ -400,6 +483,8 @@ class RenderStep:
     ) -> Path:
         workdir = render_version_directory(self.render_config, clip_id, version)
         workdir.mkdir(parents=True, exist_ok=True)
+        source_info = await self.renderer.probe(source)
+        center_y = subtitle_center_y(subtitles_config, self.render_config, source_info)
         write_ass(
             workdir / ASS_FILENAME,
             build_ass(
@@ -407,11 +492,11 @@ class RenderStep:
                 subtitles_config,
                 width=self.render_config.width,
                 height=self.render_config.height,
+                center_y=center_y,
             ),
         )
 
-        source_fps = await self.renderer.probe_fps(source)
-        fps = resolve_fps(source_fps, self.render_config)
+        fps = resolve_fps(source_info.fps, self.render_config)
         output = workdir / RENDER_FILENAME
         try:
             await self.renderer.render(source, output, fps=fps)
@@ -430,12 +515,24 @@ class RenderStep:
             file_path=str(output),
             width=self.render_config.width,
             height=self.render_config.height,
-            fps=str(fps if fps is not None else round(source_fps, 3)),
+            fps=str(fps if fps is not None else round(source_info.fps, 3)),
             duration_sec=duration_sec,
             size_bytes=output.stat().st_size,
             crf=crf,
             subtitles_mode=subtitles_config.mode,
             hook_text=hook.text if hook.enabled and hook.text else None,
+        )
+        self._logger.info(
+            "subtitles_positioned",
+            extra={
+                "event": "subtitles_positioned",
+                "clip_id": clip_id,
+                "stage": "rendering",
+                "placement": subtitles_config.placement,
+                "center_y": center_y,
+                "source_width": source_info.width,
+                "source_height": source_info.height,
+            },
         )
         return output
 

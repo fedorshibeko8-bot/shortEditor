@@ -64,7 +64,10 @@ subtitles:
   outline_color: "&H00000000"
   outline_px: 5
   shadow_px: 0
-  margin_v_percent: 60       # вертикальный центр блока субтитров, 55–65 %
+  placement: below_video     # below_video (под исходником, на размытом фоне) | percent
+  margin_v_percent: 60       # только для placement: percent — вертикальный центр блока, 55–65 %
+  gap_px: 40                 # отступ от нижней границы исходника до блока субтитров
+  bottom_margin_px: 80       # минимальный отступ блока от нижнего края кадра
   max_chars_per_line: 25
   max_words_per_line: 6
   max_lines: 2

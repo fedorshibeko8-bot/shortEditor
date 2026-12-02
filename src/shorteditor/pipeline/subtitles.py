@@ -133,8 +133,15 @@ def build_ass(
     width: int = 1080,
     height: int = 1920,
     hook_text: str | None = None,
+    center_y: int | None = None,
 ) -> str:
-    """Render the whole `.ass` file: header, style(s) and dialogue events."""
+    """Render the whole `.ass` file: header, style(s) and dialogue events.
+
+    `center_y` pins the vertical centre of the subtitle block (pixels). It is
+    passed in when the caller knows where the source video ends, so subtitles
+    can sit on the blurred background instead of on top of the picture. When
+    omitted, `config.margin_v_percent` decides the position.
+    """
     if width < 1 or height < 1:
         raise ValueError("width and height must be positive")
     if config.mode not in {"karaoke", "lines"}:
@@ -143,7 +150,9 @@ def build_ass(
     karaoke = config.mode == "karaoke"
     blocks = group_lines(list(lines), config.max_lines)
     center_x = width // 2
-    center_y = round(height * config.margin_v_percent / 100)
+    if center_y is None:
+        center_y = round(height * config.margin_v_percent / 100)
+    center_y = min(max(0, center_y), height)
     secondary = config.karaoke_highlight_color or config.primary_color
 
     hook = prepare_text(hook_text or config.hook.text) if config.hook.enabled else ""

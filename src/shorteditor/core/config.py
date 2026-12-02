@@ -128,7 +128,13 @@ class SubtitlesConfig(BaseModel):
     outline_color: str = "&H00000000"
     outline_px: int = 5
     shadow_px: int = 0
+    # `below_video` кладёт субтитры на размытый фон под исходником, `percent`
+    # ставит их по `margin_v_percent` (старое поведение и фолбэк для
+    # вертикальных исходников, где под видео просто нет места).
+    placement: Literal["below_video", "percent"] = "below_video"
     margin_v_percent: int = 60
+    gap_px: int = 40
+    bottom_margin_px: int = 80
     max_chars_per_line: int = 25
     max_words_per_line: int = 6
     max_lines: int = 2
