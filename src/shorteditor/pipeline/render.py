@@ -151,9 +151,10 @@ def subtitle_center_y(
 ) -> int | None:
     """Vertical centre for the subtitle block, `None` to use `margin_v_percent`.
 
-    With `placement: below_video` the block sits on the blurred background under
-    the source. When the source is tall enough that no usable gap is left
-    (vertical clips), the caller falls back to the percentage position.
+    With `placement: below_video` the block hangs directly under the source, on
+    the blurred background: its top edge sits `gap_px` below the picture. When
+    the source is tall enough that no usable gap is left (vertical clips), the
+    caller falls back to the percentage position.
     """
     if config.placement != "below_video":
         return None
@@ -167,10 +168,10 @@ def subtitle_center_y(
     lines = max(1, block_lines or config.max_lines)
     half = round(config.font_size * LINE_HEIGHT_RATIO * lines / 2)
     highest = frame_height - config.bottom_margin_px - half
-    lowest = bottom + config.gap_px + half
-    if lowest > highest:
+    preferred = bottom + config.gap_px + half
+    if preferred > highest:
         return None
-    return min(max(bottom + available // 2, lowest), highest)
+    return preferred
 
 
 def build_filter_graph(config: RenderConfig, *, fps: int | None) -> str:

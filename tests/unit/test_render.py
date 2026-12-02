@@ -191,16 +191,16 @@ def test_contained_bounds_centers_source_by_aspect() -> None:
     assert contained_bounds(1080, 1920, 0, 0) == (0, 1920)
 
 
-def test_subtitle_center_y_places_block_under_wide_source() -> None:
+def test_subtitle_center_y_hangs_block_right_under_wide_source() -> None:
     subs = SubtitlesConfig()
     render_config = config()
 
     center = subtitle_center_y(subs, render_config, SourceInfo(30.0, 2560, 1440))
 
-    # video ends at y=1264, gap is 656 px tall, so the block sits inside it
-    assert center is not None
-    assert 1264 < center < 1920
-    assert center == 1592
+    # video ends at y=1264; the block starts gap_px below it, not in the middle
+    half = round(subs.font_size * 1.2 * subs.max_lines / 2)
+    assert center == 1264 + subs.gap_px + half
+    assert center - half == 1264 + subs.gap_px
 
 
 def test_subtitle_center_y_keeps_block_above_bottom_edge() -> None:
