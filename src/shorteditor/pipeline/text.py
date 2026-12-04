@@ -45,6 +45,7 @@ def remove_fillers(words: list[Word], fillers: tuple[str, ...] | list[str]) -> l
 
     result: list[Word] = []
     index = 0
+    pending_pause = False
     while index < len(words):
         matched = 0
         for phrase in phrases:
@@ -54,9 +55,18 @@ def remove_fillers(words: list[Word], fillers: tuple[str, ...] | list[str]) -> l
                 matched = len(phrase)
                 break
         if matched:
+            # Пауза перед удалённым словом «ну» всё ещё есть в аудио —
+            # перенести её на следующее оставшееся слово.
+            pending_pause = pending_pause or any(
+                words[index + offset].pause_before for offset in range(matched)
+            )
             index += matched
             continue
-        result.append(words[index])
+        word = words[index]
+        if pending_pause:
+            word = Word(word.start, word.end, word.text, pause_before=True)
+            pending_pause = False
+        result.append(word)
         index += 1
     return result
 
@@ -65,12 +75,42 @@ def collapse_repeats(words: list[Word]) -> list[Word]:
     """Collapse consecutive stutter repeats, keeping the first occurrence."""
     result: list[Word] = []
     previous: str | None = None
+    pending_pause = False
     for word in words:
         key = normalize_word(word.text)
         if key and key == previous:
+            pending_pause = pending_pause or word.pause_before
             continue
+        if pending_pause:
+            word = Word(word.start, word.end, word.text, pause_before=True)
+            pending_pause = False
         result.append(word)
         previous = key or None
+    return result
+
+
+def cap_word_timings(
+    words: list[Word], *, max_seconds: float = 1.0, pause_gap_seconds: float = 0.6
+) -> list[Word]:
+    """Trim words whose `end` swallowed a pause.
+
+    Whisper's word timestamps are segment-bound: the last word before a pause
+    often runs until the next word starts, so the subtitle hangs in silence.
+    A Russian word is never spoken for two seconds; anything past the cap is
+    attributed to the pause instead.
+    """
+    if max_seconds <= 0:
+        raise ValueError("max_seconds must be positive")
+    result: list[Word] = []
+    for word in words:
+        capped = (
+            Word(word.start, round(word.start + max_seconds, 3), word.text)
+            if word.end - word.start > max_seconds
+            else word
+        )
+        if result and capped.start - result[-1].end > pause_gap_seconds:
+            capped = Word(capped.start, capped.end, capped.text, pause_before=True)
+        result.append(capped)
     return result
 
 
@@ -93,11 +133,12 @@ def split_into_lines(
         text = word.text.strip()
         if not text:
             continue
-        clean = Word(word.start, word.end, text)
+        clean = Word(word.start, word.end, text, pause_before=word.pause_before)
         extra = len(text) + (1 if current else 0)
         if current and (
             current_length + extra > max_chars_per_line
             or len(current) >= max_words_per_line
+            or word.pause_before
         ):
             lines.append(_line(current))
             current = []
@@ -120,9 +161,14 @@ def postprocess(
     max_chars_per_line: int = 25,
     max_words_per_line: int = 6,
     fillers: tuple[str, ...] | list[str] = DEFAULT_FILLERS,
+    max_word_seconds: float = 1.0,
+    pause_gap_seconds: float = 0.6,
 ) -> list[SubtitleLine]:
-    """Fillers -> repeats -> line breaking; timings are never shifted."""
-    cleaned = remove_fillers(words, fillers)
+    """Fillers -> repeats -> line breaking; word starts are never shifted."""
+    capped = cap_word_timings(
+        words, max_seconds=max_word_seconds, pause_gap_seconds=pause_gap_seconds
+    )
+    cleaned = remove_fillers(capped, fillers)
     cleaned = collapse_repeats(cleaned)
     return split_into_lines(
         cleaned,
@@ -171,7 +217,7 @@ def override_lines(
             "Число слов должно совпадать."
         )
     rewritten = [
-        Word(word.start, word.end, token)
+        Word(word.start, word.end, token, pause_before=word.pause_before)
         for word, token in zip(base, tokens, strict=True)
     ]
     return split_into_lines(

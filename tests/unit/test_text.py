@@ -7,6 +7,7 @@ from shorteditor.pipeline.text import (
     MAX_TEXT_OVERRIDE_CHARS,
     SubtitleLine,
     TextOverrideError,
+    cap_word_timings,
     collapse_repeats,
     normalize_word,
     override_lines,
@@ -139,6 +140,32 @@ def test_split_into_lines_skips_blank_words_and_returns_empty_for_empty_input() 
 def test_split_into_lines_validates_limits(chars: int, count: int) -> None:
     with pytest.raises(ValueError):
         split_into_lines(words("тест"), max_chars_per_line=chars, max_words_per_line=count)
+
+
+def test_cap_word_timings_trims_word_that_swallowed_a_pause() -> None:
+    """Whisper растягивает слово до следующей фразы — субтитр висит в тишине."""
+    source = [Word(7.56, 9.22, "как"), Word(9.22, 9.50, "и")]
+
+    capped = cap_word_timings(source, max_seconds=1.0)
+
+    assert capped[0] == Word(7.56, 8.56, "как")
+    assert capped[1].text == "и" and capped[1].pause_before is True
+    with pytest.raises(ValueError, match="positive"):
+        cap_word_timings(source, max_seconds=0)
+
+
+def test_split_into_lines_breaks_on_long_pause() -> None:
+    source = [
+        Word(0.0, 0.4, "раз"),
+        Word(0.4, 0.8, "два"),
+        Word(2.0, 2.4, "три", pause_before=True),
+    ]
+
+    lines = split_into_lines(source)
+
+    assert [line.text for line in lines] == ["раз два", "три"]
+    assert lines[0].end == 0.8
+    assert lines[1].start == 2.0
 
 
 def test_postprocess_combines_fillers_repeats_and_lines() -> None:

@@ -67,11 +67,28 @@ def prepare_text(text: str) -> str:
     return escape_text(sanitize_text(text))
 
 
-def group_lines(lines: Sequence[SubtitleLine], max_lines: int) -> list[list[SubtitleLine]]:
-    """Pack consecutive lines into on-screen blocks of at most `max_lines`."""
+def group_lines(
+    lines: Sequence[SubtitleLine],
+    max_lines: int,
+) -> list[list[SubtitleLine]]:
+    """Pack consecutive lines into on-screen blocks, breaking on long pauses.
+
+    A block is one ASS event and therefore stays visible until its last word.
+    Without the pause check, line 1 keeps hanging over a silence while line 2
+    has not been spoken yet.
+    """
     if max_lines < 1:
         raise ValueError("max_lines must be at least 1")
-    return [list(lines[index : index + max_lines]) for index in range(0, len(lines), max_lines)]
+    blocks: list[list[SubtitleLine]] = []
+    current: list[SubtitleLine] = []
+    for line in lines:
+        if current and (len(current) >= max_lines or line.words[0].pause_before):
+            blocks.append(current)
+            current = []
+        current.append(line)
+    if current:
+        blocks.append(current)
+    return blocks
 
 
 def _centiseconds(seconds: float) -> int:

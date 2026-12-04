@@ -248,6 +248,11 @@ class SubtitlesConfig(BaseModel):
     max_chars_per_line: int = 25
     max_words_per_line: int = 6
     max_lines: int = 2
+    # faster-whisper часто «растягивает» последнее слово до следующей фразы и
+    # относит паузу к его длительности. Ограничиваем длительность слова и
+    # гасим субтитр на паузе, чтобы текст не висел в тишине.
+    max_word_seconds: float = Field(default=1.0, gt=0.2, le=5.0)
+    pause_gap_seconds: float = Field(default=0.6, gt=0.1, le=3.0)
     uppercase: bool = False
     fillers: list[str] = Field(default_factory=lambda: list(DEFAULT_FILLERS))
     hook: SubtitleHookConfig = Field(default_factory=SubtitleHookConfig)

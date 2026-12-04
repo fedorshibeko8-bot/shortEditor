@@ -175,6 +175,8 @@ def build_lines(
         max_chars_per_line=config.max_chars_per_line,
         max_words_per_line=config.max_words_per_line,
         fillers=config.fillers,
+        max_word_seconds=config.max_word_seconds,
+        pause_gap_seconds=config.pause_gap_seconds,
     )
     if options is None or options.text_override is None:
         return lines

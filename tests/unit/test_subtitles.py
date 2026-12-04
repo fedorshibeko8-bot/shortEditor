@@ -77,6 +77,32 @@ def test_group_lines_respects_max_lines_and_validates() -> None:
         group_lines(lines, 0)
 
 
+def test_group_lines_breaks_on_pause_instead_of_holding_line_one() -> None:
+    lines = [
+        line(Word(0.0, 1.0, "а")),
+        line(Word(1.0, 2.0, "б")),
+        line(Word(3.0, 4.0, "в", pause_before=True)),
+    ]
+
+    blocks = group_lines(lines, 2)
+
+    assert [[item.text for item in block] for block in blocks] == [["а", "б"], ["в"]]
+
+
+def test_build_ass_leaves_gap_in_silence_instead_of_holding_subtitle() -> None:
+    lines = [
+        line(Word(0.0, 0.5, "раз"), Word(0.5, 1.0, "два")),
+        line(Word(2.0, 2.4, "три", pause_before=True)),
+    ]
+
+    script = build_ass(lines, config(max_lines=2))
+    dialogue = [row for row in script.splitlines() if row.startswith("Dialogue:")]
+
+    assert len(dialogue) == 2
+    assert "0:00:01.00" in dialogue[0]  # субтитр гаснет до начала паузы
+    assert "0:00:02.00" in dialogue[1]
+
+
 def test_build_ass_matches_snapshot() -> None:
     lines = [line(Word(0.0, 0.5, "Привет"), Word(0.5, 1.2, "мир!"))]
 

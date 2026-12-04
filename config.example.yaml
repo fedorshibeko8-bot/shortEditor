@@ -117,6 +117,8 @@ subtitles:
   max_chars_per_line: 25
   max_words_per_line: 6
   max_lines: 2
+  max_word_seconds: 1.0   # длиннее — считаем, что whisper отнёс к слову паузу
+  pause_gap_seconds: 0.6  # пауза дольше — гасим субтитр и начинаем новый блок
   uppercase: false
   fillers: ["э", "эм", "ээ", "ну", "вот", "типа", "как бы", "короче"]  # удаляются из субтитров
   hook:

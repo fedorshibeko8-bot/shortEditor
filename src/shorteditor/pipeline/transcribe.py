@@ -44,6 +44,9 @@ class Word:
     start: float
     end: float
     text: str
+    # Истина, если перед словом была пауза: переносится через фильтры текста
+    # и правку субтитров, чтобы гасить субтитр в тишине.
+    pause_before: bool = False
 
 
 @dataclass(frozen=True, slots=True)
