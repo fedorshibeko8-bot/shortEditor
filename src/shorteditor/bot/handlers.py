@@ -223,7 +223,11 @@ def create_handlers(
             parse_mode="HTML",
         )
 
-    @router.callback_query(F.data.startswith("clip:"))
+    @router.callback_query(
+        F.data.startswith("clip:")
+        | F.data.startswith("a:")
+        | F.data.startswith("r:")
+    )
     async def moderation_handler(query: CallbackQuery) -> None:
         parsed = parse_callback(query.data or "")
         if parsed is None:

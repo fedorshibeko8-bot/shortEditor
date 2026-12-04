@@ -111,7 +111,21 @@ class ClipRepository:
     def __init__(self, database_path: str | Path) -> None:
         self.database_path = str(database_path)
 
-    async def create_clip(self, clip_id: str, **fields: Any) -> bool:
+    async def create_clip(
+        self,
+        clip_id: str,
+        *,
+        status: ClipStatus | str = ClipStatus.NEW,
+        rejection_reason: str | None = None,
+        **fields: Any,
+    ) -> bool:
+        """Insert a clip row once; ``False`` means it already existed.
+
+        ``status`` and ``rejection_reason`` let the parser persist rejects that
+        happen before moderation (for example a foreign-language clip), so the
+        next poll treats them as duplicates instead of downloading the audio
+        again.
+        """
         allowed = {
             "title",
             "channel_login",
@@ -128,8 +142,11 @@ class ClipRepository:
             raise ValueError(f"Unknown clip fields: {sorted(extra)}")
 
         columns = ["clip_id", "status", *fields]
+        values = [clip_id, ClipStatus(status).value, *(fields[key] for key in fields)]
+        if rejection_reason is not None:
+            columns.append("rejection_reason")
+            values.append(rejection_reason)
         placeholders = ", ".join("?" for _ in columns)
-        values = [clip_id, ClipStatus.NEW.value, *(fields[key] for key in fields)]
         async with aiosqlite.connect(self.database_path) as db:
             cursor = await db.execute(
                 f"INSERT OR IGNORE INTO clips ({', '.join(columns)}) VALUES ({placeholders})",
