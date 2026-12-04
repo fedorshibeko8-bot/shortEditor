@@ -40,7 +40,7 @@ async def test_idempotent_migration_creates_tables_and_ttl_index(tmp_path: Path)
     assert "sent_to_admin_at" in clip_columns
     assert {"card_chat_id", "card_message_id", "card_caption"} <= clip_columns
     assert "idx_clips_status_sent_at" in indexes
-    assert migrations == [1, 2, 3, 4]
+    assert migrations == [1, 2, 3, 4, 5]
 
 
 @pytest.mark.asyncio
@@ -114,6 +114,25 @@ async def test_existing_clip_ids_chunks_input_and_handles_empty_iterable(
     all_ids = (f"candidate-{index}" for index in range(1001))
     assert await repository.existing_clip_ids(all_ids) == {"candidate-5", "candidate-1000"}
     assert await repository.existing_clip_ids(iter(())) == set()
+
+
+@pytest.mark.asyncio
+async def test_existing_clip_ids_skip_new_keeps_undelivered_clips_retryable(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "shorteditor.db"
+    await initialize_database(db_path)
+    repository = ClipRepository(db_path)
+    await repository.create_clip("undelivered")
+    await repository.create_clip("delivered")
+    await repository.mark_sent_to_admin(
+        "delivered", chat_id=1, message_id=2, caption="card"
+    )
+
+    ids = ["undelivered", "delivered"]
+    assert await repository.existing_clip_ids(ids) == {"undelivered", "delivered"}
+    # Клип, чья карточка никому не дошла, обязан попасть в следующий опрос.
+    assert await repository.existing_clip_ids(ids, skip_new=True) == {"delivered"}
 
 
 @pytest.mark.asyncio

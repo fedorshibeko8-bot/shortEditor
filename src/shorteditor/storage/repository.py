@@ -18,6 +18,16 @@ class AttemptResult:
     failed: bool
 
 
+@dataclass(frozen=True, slots=True)
+class Publication:
+    """Where a finished render is durably stored."""
+
+    chat_id: int
+    message_id: int
+    file_id: str
+    url: str
+
+
 @dataclass(frozen=True)
 class ExpiredCandidate:
     clip_id: str
@@ -128,18 +138,55 @@ class ClipRepository:
             await db.commit()
             return cursor.rowcount > 0
 
-    async def existing_clip_ids(self, clip_ids: Iterable[str]) -> set[str]:
+    async def existing_clip_ids(
+        self,
+        clip_ids: Iterable[str],
+        *,
+        skip_new: bool = False,
+    ) -> set[str]:
+        """Return the subset of `clip_ids` already stored.
+
+        `skip_new=True` ignores rows that never got a moderation card (for
+        example because every admin chat was unreachable). Such clips are
+        retried on the next poll instead of being lost as duplicates.
+        """
         existing: set[str] = set()
         ids = iter(clip_ids)
+        status_clause = " AND status <> 'new'" if skip_new else ""
         async with aiosqlite.connect(self.database_path) as db:
             while chunk := list(islice(ids, 500)):
                 placeholders = ", ".join("?" for _ in chunk)
                 cursor = await db.execute(
-                    f"SELECT clip_id FROM clips WHERE clip_id IN ({placeholders})",
+                    f"SELECT clip_id FROM clips WHERE clip_id IN ({placeholders})"
+                    f"{status_clause}",
                     chunk,
                 )
                 existing.update(row[0] for row in await cursor.fetchall())
         return existing
+
+    async def cleanup_old_records(self, days: int) -> tuple[int, int]:
+        """Delete clip rows and events older than `days`.
+
+        Returns ``(deleted_clips, deleted_events)``. Events are removed first
+        so no transition log keeps a dangling reference to a deleted clip.
+        """
+        if days < 1:
+            raise ValueError("days must be at least 1")
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                "DELETE FROM events WHERE created_at < "
+                "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
+                (f"-{days} days",),
+            )
+            deleted_events = cursor.rowcount
+            cursor = await db.execute(
+                "DELETE FROM clips WHERE created_record_at < "
+                "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
+                (f"-{days} days",),
+            )
+            deleted_clips = cursor.rowcount
+            await db.commit()
+        return deleted_clips, deleted_events
 
     async def get_clip(self, clip_id: str) -> ClipRecord | None:
         async with aiosqlite.connect(self.database_path) as db:
@@ -701,6 +748,7 @@ class ClipRepository:
         target: ClipStatus | str,
         *,
         comment: str | None = None,
+        publication: Publication | None = None,
     ) -> bool:
         """Apply a moderation #2 decision (`published`/`rejected`) to the clip."""
         target_status = ClipStatus(target)
@@ -732,10 +780,29 @@ class ClipRepository:
                 UPDATE clips
                 SET status = ?,
                     rejection_reason = CASE WHEN ? IS NULL THEN rejection_reason ELSE ? END,
+                    storage_chat_id = COALESCE(?, storage_chat_id),
+                    storage_message_id = COALESCE(?, storage_message_id),
+                    storage_file_id = COALESCE(?, storage_file_id),
+                    storage_url = COALESCE(?, storage_url),
+                    published_at = CASE
+                        WHEN ? IS NOT NULL AND published_at IS NULL
+                        THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        ELSE published_at
+                    END,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE clip_id = ?
                 """,
-                (target_status.value, comment, comment, clip_id),
+                (
+                    target_status.value,
+                    comment,
+                    comment,
+                    publication.chat_id if publication else None,
+                    publication.message_id if publication else None,
+                    publication.file_id if publication else None,
+                    publication.url if publication else None,
+                    publication.url if publication else None,
+                    clip_id,
+                ),
             )
             await db.execute(
                 """
@@ -760,6 +827,16 @@ class ClipRepository:
                             "from": current_status.value,
                             "to": target_status.value,
                             "comment": comment,
+                            "publication": (
+                                {
+                                    "chat_id": publication.chat_id,
+                                    "message_id": publication.message_id,
+                                    "file_id": publication.file_id,
+                                    "url": publication.url,
+                                }
+                                if publication
+                                else None
+                            ),
                         }
                     ),
                 ),

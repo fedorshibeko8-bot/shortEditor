@@ -4,7 +4,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 async def initialize_database(database_path: str | Path) -> None:
@@ -36,6 +36,11 @@ async def initialize_database(database_path: str | Path) -> None:
                 duration_sec REAL,
                 views INTEGER,
                 created_at TEXT,
+                storage_chat_id INTEGER,
+                storage_message_id INTEGER,
+                storage_file_id TEXT,
+                storage_url TEXT,
+                published_at TEXT,
                 sent_to_admin_at TEXT,
                 card_chat_id INTEGER,
                 card_message_id INTEGER,
@@ -60,6 +65,11 @@ async def initialize_database(database_path: str | Path) -> None:
             ("rejection_reason", "TEXT"),
             ("worker_claim", "TEXT"),
             ("claimed_at", "TEXT"),
+            ("storage_chat_id", "INTEGER"),
+            ("storage_message_id", "INTEGER"),
+            ("storage_file_id", "TEXT"),
+            ("storage_url", "TEXT"),
+            ("published_at", "TEXT"),
         ):
             if name not in columns:
                 await db.execute(f"ALTER TABLE clips ADD COLUMN {name} {definition}")
