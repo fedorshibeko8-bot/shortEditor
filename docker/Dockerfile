@@ -17,7 +17,8 @@ RUN fc-cache -f
 COPY pyproject.toml ./
 COPY src ./src
 COPY assets ./assets
-RUN pip install --no-cache-dir ".[asr]"
+RUN pip install --no-cache-dir ".[asr]" \
+    && python -m playwright install --with-deps chromium
 
 RUN groupadd --gid 1000 app \
     && useradd --uid 1000 --gid app --create-home --shell /usr/sbin/nologin app \

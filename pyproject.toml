@@ -16,6 +16,8 @@ dependencies = [
   "PyYAML>=6.0,<7",
   "tzdata>=2024.1",
   "yt-dlp>=2024.1,<2027",
+  # HTML-источник парсера: headless Chromium для публичных страниц Twitch.
+  "playwright>=1.44,<2",
 ]
 
 [project.optional-dependencies]
@@ -30,6 +32,13 @@ test = [
   "pytest>=8,<10",
   "pytest-asyncio>=1,<2",
   # the ASR sample loader is covered by unit tests without the full asr extra
+  "numpy>=1.26",
+]
+# Локальная проверка превью на сексуальный контент (parser/nsfw.py).
+# Без этого extra фильтр пропускает клипы: модель не загружается.
+nsfw = [
+  "onnxruntime>=1.17",
+  "pillow>=10",
   "numpy>=1.26",
 ]
 dev = [

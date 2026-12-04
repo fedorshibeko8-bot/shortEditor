@@ -42,7 +42,25 @@ def test_environment_settings_load_required_values(monkeypatch: pytest.MonkeyPat
     settings = load_settings(tmp_path / "missing.env")
 
     assert settings.telegram_admin_id == 123
+    assert settings.telegram_admin_ids == [123]
     assert settings.r2_bucket == "bucket"
+
+
+def test_empty_optional_twitch_keys_are_allowed(monkeypatch, tmp_path: Path) -> None:
+    values = {
+        "TELEGRAM_BOT_TOKEN": "test-token",
+        "TELEGRAM_ADMIN_ID": "123",
+        "TELEGRAM_STORAGE_CHANNEL_ID": "-1001",
+        "TWITCH_CLIENT_ID": "",
+        "TWITCH_CLIENT_SECRET": "",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+    settings = load_settings(tmp_path / "missing.env")
+
+    assert not settings.twitch_client_id
+    assert not settings.twitch_client_secret
 
 
 def test_config_defaults_match_example_values() -> None:
@@ -74,7 +92,18 @@ def test_config_defaults_match_example_values() -> None:
     assert config.render.crf_step == 4
     assert config.render.max_size_retries == 2
 
-    assert example == config
+    # The example ships with the HTML source preconfigured for Russian GTA VI
+    # clips; library defaults stay neutral (no language/category filters).
+    expected = config.model_copy(deep=True)
+    expected.parser = config.parser.model_copy(
+        update={
+            "source": "html",
+            "languages": ["ru"],
+            "browser_timeout_seconds": 30,
+            "categories": ["Grand Theft Auto VI"],
+        }
+    )
+    assert example == expected
 
 
 def test_invalid_config_is_rejected(tmp_path: Path) -> None:

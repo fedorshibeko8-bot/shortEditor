@@ -15,6 +15,7 @@ from shorteditor.parser.filters import (
     filter_clips,
     select_candidates,
 )
+from shorteditor.parser.nsfw import SexualVerdict
 from shorteditor.parser.twitch import TwitchClip, TwitchGame, TwitchUser
 
 NOW = datetime(2026, 11, 28, 12, tzinfo=UTC)
@@ -122,6 +123,32 @@ def test_categories_filter_by_resolved_game_id_and_empty_list_disables_filter() 
     assert evaluate_clip(make_clip(), DEFAULT_SETTINGS, now=NOW) == ()
 
 
+def test_russian_language_requires_cyrillic_title_only_as_fallback() -> None:
+    configured = settings(languages=frozenset({"ru"}), require_cyrillic_title=True)
+
+    assert evaluate_clip(
+        replace(make_clip(), title="Смешной момент", language="ru"), configured, now=NOW
+    ) == ()
+    assert evaluate_clip(
+        replace(make_clip(), title="Funny moment", language="ru"), configured, now=NOW
+    ) == ("language_title",)
+
+
+def test_audio_detection_replaces_cyrillic_title_heuristic() -> None:
+    configured = build_settings(ParserConfig(languages=["ru"]), games={}, users={})
+
+    assert configured.require_cyrillic_title is False
+    assert evaluate_clip(
+        replace(make_clip(), title="Funny moment", language="ru"), configured, now=NOW
+    ) == ()
+
+
+def test_default_blocklist_catches_english_sexual_words() -> None:
+    assert evaluate_clip(
+        replace(make_clip(), title="boobies"), DEFAULT_SETTINGS, now=NOW
+    ) == ("blocked_keyword",)
+
+
 def test_filter_clips_groups_accepted_and_rejected_results() -> None:
     result = filter_clips(
         [make_clip(clip_id="accepted"), make_clip(clip_id="rejected", duration=61)],
@@ -171,13 +198,50 @@ def test_evaluate_clip_returns_all_rejection_reasons_in_stable_order() -> None:
     )
 
 
+def test_title_blocklist_rejects_any_casefolded_match() -> None:
+    configured = settings(blocked_keywords=("onlyfans", "стриптиз"))
+
+    assert evaluate_clip(
+        make_clip(title="ONLYFANS promo"), configured, now=NOW
+    ) == ("blocked_keyword",)
+    assert evaluate_clip(
+        make_clip(title="Стриптиз в клубе"), configured, now=NOW
+    ) == ("blocked_keyword",)
+    # Жестокость и преступления не в стоп-листе — проходят.
+    assert evaluate_clip(make_clip(title="Ограбление и погоня"), configured, now=NOW) == ()
+
+
+def test_build_settings_lowercases_blocklist_and_skips_blanks() -> None:
+    configured = build_settings(
+        ParserConfig(title_blocklist=["NSFW", "  ", "Голая"]),
+        games={},
+        users={},
+    )
+
+    assert configured.blocked_keywords == ("nsfw", "голая")
+
+
+class FakeSexualFilter:
+    def __init__(self, verdicts: list[SexualVerdict | None]) -> None:
+        self._verdicts = list(verdicts)
+        self.checked = 0
+
+    async def check(self, image_url: str) -> SexualVerdict | None:
+        self.checked += 1
+        return self._verdicts.pop(0) if self._verdicts else None
+
+
 class FakeKnownIds:
     def __init__(self, existing: set[str]) -> None:
         self.existing = existing
         self.requested: tuple[str, ...] = ()
+        self.skip_new = False
 
-    async def existing_clip_ids(self, clip_ids: Iterable[str]) -> set[str]:
+    async def existing_clip_ids(
+        self, clip_ids: Iterable[str], *, skip_new: bool = False
+    ) -> set[str]:
         self.requested = tuple(clip_ids)
+        self.skip_new = skip_new
         return self.existing & set(self.requested)
 
 
@@ -196,6 +260,57 @@ async def test_select_candidates_rejects_known_clip_ids_as_duplicates() -> None:
         ("known", ("duplicate",))
     ]
     assert known_ids.requested == ("known", "new")
+    # Клип без доставленной карточки остаётся `new` и должен retry-иться.
+    assert known_ids.skip_new is True
+    assert result.flagged == ()
+
+
+@pytest.mark.asyncio
+async def test_select_candidates_drops_sexual_and_flags_borderline() -> None:
+    checker = FakeSexualFilter(
+        [
+            SexualVerdict.SAFE,
+            SexualVerdict.REVIEW,
+            SexualVerdict.BLOCKED,
+            None,
+        ]
+    )
+
+    result = await select_candidates(
+        [
+            make_clip(clip_id="safe"),
+            make_clip(clip_id="borderline"),
+            make_clip(clip_id="blocked"),
+            make_clip(clip_id="unavailable"),
+        ],
+        settings=DEFAULT_SETTINGS,
+        known_ids=FakeKnownIds(set()),
+        now=NOW,
+        sexual_filter=checker,
+    )
+
+    assert [clip.id for clip in result.accepted] == ["safe", "borderline", "unavailable"]
+    assert [clip.id for clip in result.flagged] == ["borderline"]
+    assert [(item.clip.id, item.reasons) for item in result.rejected] == [
+        ("blocked", ("sexual",))
+    ]
+    assert checker.checked == 4
+
+
+@pytest.mark.asyncio
+async def test_select_candidates_skips_sexual_check_for_duplicates() -> None:
+    checker = FakeSexualFilter([SexualVerdict.SAFE])
+
+    result = await select_candidates(
+        [make_clip(clip_id="known")],
+        settings=DEFAULT_SETTINGS,
+        known_ids=FakeKnownIds({"known"}),
+        now=NOW,
+        sexual_filter=checker,
+    )
+
+    assert result.accepted == ()
+    assert checker.checked == 0
 
 
 def test_build_settings_raises_for_unknown_category_name() -> None:

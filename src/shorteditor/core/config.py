@@ -5,32 +5,124 @@ import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from threading import RLock
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class AppSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     telegram_bot_token: str = Field(min_length=1)
-    telegram_admin_id: int
-    twitch_client_id: str = Field(min_length=1)
-    twitch_client_secret: str = Field(min_length=1)
-    r2_account_id: str = Field(min_length=1)
-    r2_access_key_id: str = Field(min_length=1)
-    r2_secret_access_key: str = Field(min_length=1)
-    r2_bucket: str = Field(min_length=1)
+    # Legacy single-admin variable is still accepted; TELEGRAM_ADMIN_IDS wins.
+    telegram_admin_id: int | None = None
+    telegram_admin_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
+    # Private channel used as the durable store for finished renders.
+    telegram_storage_channel_id: int | None = None
+    # Helix credentials are only needed when parser.source == "helix".
+    # The default HTML source parses the public Twitch pages instead.
+    twitch_client_id: str | None = None
+    twitch_client_secret: str | None = None
+    # R2 is kept only as a legacy fallback; publication goes to Telegram now.
+    r2_account_id: str | None = None
+    r2_access_key_id: str | None = None
+    r2_secret_access_key: str | None = None
+    r2_bucket: str | None = None
     r2_public_base_url: str | None = None
     log_level: str | None = None
     tz: str = "Europe/Moscow"
+
+    @field_validator("telegram_admin_ids", mode="before")
+    @classmethod
+    def _split_admin_ids(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [int(item.strip()) for item in value.split(",") if item.strip()]
+        return value
+
+    @model_validator(mode="after")
+    def _collect_admin_ids(self) -> AppSettings:
+        ids = [*self.telegram_admin_ids]
+        if self.telegram_admin_id is not None:
+            ids.append(self.telegram_admin_id)
+        self.telegram_admin_ids = list(dict.fromkeys(ids))
+        if not self.telegram_admin_ids:
+            raise ValueError("TELEGRAM_ADMIN_IDS or TELEGRAM_ADMIN_ID is required")
+        return self
+
+
+# Стоп-лист по умолчанию: только про наготу и секс. Насилие и преступления
+# разрешены заказчиком, поэтому общих слов вроде «18+» здесь быть не должно.
+DEFAULT_TITLE_BLOCKLIST = (
+    "onlyfans",
+    "nsfw",
+    "hot tub",
+    "стриптиз",
+    "strip",
+    "разделась",
+    "раздева",
+    "голая",
+    "голый",
+    "обнаж",
+    "сиськ",
+    "груд",
+    "попк",
+    "секс",
+    "порн",
+    "boob",
+    "tits",
+    "nude",
+    "naked",
+    "topless",
+)
+
+
+class SexualFilterConfig(BaseModel):
+    """Проверка превью клипа на сексуальный контент (SPEC §3.1).
+
+    Нагота и «стрипуха» отсекаются, остальное 18+ (насилие, преступления)
+    проходит без ограничений — поэтому пороги считаются только по
+    сексуальным классам модели.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    # Путь к ONNX-модели; без файла проверка пропускается с предупреждением.
+    model_path: str = "models/nsfw.onnx"
+    # >= block: клип отклоняется; >= review: уходит админу с пометкой.
+    block_threshold: float = Field(default=0.6, ge=0, le=1)
+    review_threshold: float = Field(default=0.3, ge=0, le=1)
+    timeout_seconds: float = Field(default=10, ge=1)
+
+    @model_validator(mode="after")
+    def validate_thresholds(self) -> SexualFilterConfig:
+        if self.review_threshold > self.block_threshold:
+            raise ValueError("review_threshold must be <= block_threshold")
+        return self
+
+
+class LanguageDetectionConfig(BaseModel):
+    """Pre-moderation speech language check on a short middle segment."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    model: str = "tiny"
+    segment_seconds: int = Field(default=10, ge=3, le=30)
+    min_probability: float = Field(default=0.5, ge=0, le=1)
+    timeout_seconds: float = Field(default=60, ge=10)
 
 
 class ParserConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # `html` drives the public Twitch pages with a headless browser and needs
+    # no API credentials. `helix` keeps the original official-API client.
+    source: Literal["html", "helix"] = "html"
+    languages: list[str] = Field(default_factory=list)
+    browser_timeout_seconds: float = Field(default=30, ge=5)
     http_timeout_seconds: float = Field(default=10, ge=1)
     http_max_attempts: int = Field(default=3, ge=1, le=5)
     poll_interval_minutes: int = 15
@@ -44,9 +136,19 @@ class ParserConfig(BaseModel):
     channels_whitelist: list[str] = Field(default_factory=list)
     channels_blacklist: list[str] = Field(default_factory=list)
     title_keywords: list[str] = Field(default_factory=list)
+    # Стоп-лист заголовка: любое совпадение отклоняет клип (в отличие от
+    # `title_keywords`, где совпадение обязательно).
+    title_blocklist: list[str] = Field(default_factory=lambda: list(DEFAULT_TITLE_BLOCKLIST))
+    sexual_filter: SexualFilterConfig = Field(default_factory=lambda: SexualFilterConfig())
     max_candidates_per_poll: int = 20
     candidate_ttl_hours: int = Field(default=24, ge=1, le=168)
     candidate_ttl_scan_minutes: int = Field(default=10, ge=1)
+    # Клипы старше окна поиска больше не могут попасть в выдачу, поэтому
+    # journal-записи и события можно удалять, не ломая дедупликацию.
+    journal_retention_days: int = Field(default=7, ge=1)
+    language_detection: LanguageDetectionConfig = Field(
+        default_factory=LanguageDetectionConfig
+    )
 
     @model_validator(mode="after")
     def validate_duration_range(self) -> ParserConfig:
@@ -188,7 +290,7 @@ class RenderConfig(BaseModel):
 class PublishConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: str = "r2"
+    provider: str = "telegram"
     key_template: str = "{yyyy}/{mm}/{dd}/{clip_id}.mp4"
     meta_template: str = "{yyyy}/{mm}/{dd}/{clip_id}.meta.json"
     cleanup_temp_after_publish: bool = True

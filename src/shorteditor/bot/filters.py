@@ -15,6 +15,8 @@ EDITABLE_FILTERS: dict[str, tuple[str, Any]] = {
     "channels_whitelist": ("Белый список каналов", list[str]),
     "channels_blacklist": ("Чёрный список каналов", list[str]),
     "title_keywords": ("Ключевые слова в названии", list[str]),
+    "title_blocklist": ("Стоп-слова в названии", list[str]),
+    "languages": ("Языки клипов", list[str]),
     "min_views": ("Минимум просмотров", int),
     "max_views": ("Максимум просмотров", int | None),
     "min_duration_seconds": ("Минимальная длительность, секунд", int),
@@ -28,6 +30,8 @@ _LIST_FILTERS = {
     "channels_whitelist",
     "channels_blacklist",
     "title_keywords",
+    "title_blocklist",
+    "languages",
 }
 _USAGE = html.escape("Использование: /filters set <ключ> <значение>")
 
