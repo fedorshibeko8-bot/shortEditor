@@ -15,6 +15,21 @@ class ClipStatus(str, Enum):
     FAILED = "failed"
 
 
+class RenderStatus(str, Enum):
+    """Lifecycle of a single render version (``renders.status``).
+
+    Kept apart from :class:`ClipStatus`: a clip is rendered once per version, and
+    moderation #2 decisions are recorded on the version, not on the clip.
+    """
+
+    RENDERING = "rendering"
+    RENDERED = "rendered"
+    AWAITING_REVIEW = "awaiting_review"
+    PUBLISHED = "published"
+    REJECTED = "rejected"
+    REVISION = "revision"
+
+
 ALLOWED_TRANSITIONS: dict[ClipStatus, frozenset[ClipStatus]] = {
     ClipStatus.NEW: frozenset({ClipStatus.SENT_TO_ADMIN, ClipStatus.REJECTED}),
     ClipStatus.SENT_TO_ADMIN: frozenset({

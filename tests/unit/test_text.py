@@ -4,12 +4,16 @@ import pytest
 
 from shorteditor.core.config import SubtitlesConfig
 from shorteditor.pipeline.text import (
+    MAX_TEXT_OVERRIDE_CHARS,
     SubtitleLine,
+    TextOverrideError,
     collapse_repeats,
     normalize_word,
+    override_lines,
     postprocess,
     remove_fillers,
     split_into_lines,
+    validate_text_override,
 )
 from shorteditor.pipeline.transcribe import Word
 
@@ -174,3 +178,48 @@ def test_subtitles_config_has_default_fillers() -> None:
     assert "ну" in config.fillers
     assert config.max_chars_per_line == 25
     assert config.max_words_per_line == 6
+
+
+def test_override_lines_rewrites_text_and_keeps_timings() -> None:
+    lines = split_into_lines(words("привет", "мир", "друзья"))
+
+    result = override_lines(lines, "пока свет земля")
+
+    assert [word.text for line in result for word in line.words] == [
+        "пока",
+        "свет",
+        "земля",
+    ]
+    assert result[0].start == 0.0
+    assert result[-1].end == 1.5
+
+
+def test_override_lines_rejects_word_count_mismatch() -> None:
+    lines = split_into_lines(words("привет", "мир"))
+
+    with pytest.raises(TextOverrideError, match="слов"):
+        override_lines(lines, "одно")
+
+
+def test_override_lines_rejects_empty_text() -> None:
+    lines = split_into_lines(words("привет", "мир"))
+
+    with pytest.raises(TextOverrideError, match="пуст"):
+        override_lines(lines, "   ")
+
+
+def test_validate_text_override_normalises_and_limits_length() -> None:
+    assert validate_text_override("  много   пробелов ") == "много пробелов"
+
+    with pytest.raises(TextOverrideError, match="символов"):
+        validate_text_override("а" * (MAX_TEXT_OVERRIDE_CHARS + 1))
+
+
+def test_override_lines_respects_line_limits() -> None:
+    lines = split_into_lines(words(*["слово"] * 6), max_words_per_line=6)
+
+    result = override_lines(
+        lines, "один два три четыре пять шесть", max_words_per_line=3
+    )
+
+    assert [len(line.words) for line in result] == [3, 3]

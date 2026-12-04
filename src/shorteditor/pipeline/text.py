@@ -129,3 +129,53 @@ def postprocess(
         max_chars_per_line=max_chars_per_line,
         max_words_per_line=max_words_per_line,
     )
+
+
+MAX_TEXT_OVERRIDE_CHARS = 1000
+
+
+class TextOverrideError(ValueError):
+    """The admin's subtitle text cannot be aligned with the stored timings."""
+
+
+def validate_text_override(text: str) -> str:
+    """Normalise admin input for a subtitle rewrite (SPEC §3.7: ≤ 1000 chars)."""
+    normalised = " ".join(text.split())
+    if not normalised:
+        raise TextOverrideError("Текст субтитров пуст.")
+    if len(normalised) > MAX_TEXT_OVERRIDE_CHARS:
+        raise TextOverrideError(
+            f"Текст длиннее {MAX_TEXT_OVERRIDE_CHARS} символов ({len(normalised)})."
+        )
+    return normalised
+
+
+def override_lines(
+    lines: list[SubtitleLine],
+    text: str,
+    *,
+    max_chars_per_line: int = 25,
+    max_words_per_line: int = 6,
+) -> list[SubtitleLine]:
+    """Rewrite subtitle text, keeping the original word timings.
+
+    The admin edits exactly what is on screen, so the word count must match the
+    post-processed transcript. Timings are never invented: a mismatch is an
+    error, not something to stretch (SPEC §3.7).
+    """
+    base = [word for line in lines for word in line.words]
+    tokens = validate_text_override(text).split()
+    if len(tokens) != len(base):
+        raise TextOverrideError(
+            f"В новом тексте {len(tokens)} слов, в транскрипте {len(base)}. "
+            "Число слов должно совпадать."
+        )
+    rewritten = [
+        Word(word.start, word.end, token)
+        for word, token in zip(base, tokens, strict=True)
+    ]
+    return split_into_lines(
+        rewritten,
+        max_chars_per_line=max_chars_per_line,
+        max_words_per_line=max_words_per_line,
+    )

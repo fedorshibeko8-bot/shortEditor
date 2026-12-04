@@ -167,6 +167,22 @@ def test_emoji_only_word_is_removed_but_keeps_karaoke_timing() -> None:
     assert "{\\k50} {\\k50}ок" in script
 
 
+def test_explicit_center_y_overrides_percentage_position() -> None:
+    lines = [line(Word(0.0, 1.0, "под видео"))]
+
+    script = build_ass(lines, config(), center_y=1592)
+
+    assert "{\\an5\\pos(540,1592)}" in script
+    assert "{\\an5\\pos(540,1152)}" not in script
+
+
+def test_center_y_is_clamped_into_the_frame() -> None:
+    lines = [line(Word(0.0, 1.0, "текст"))]
+
+    assert "{\\an5\\pos(540,0)}" in build_ass(lines, config(), center_y=-50)
+    assert "{\\an5\\pos(540,1920)}" in build_ass(lines, config(), center_y=5000)
+
+
 def test_hook_is_rendered_as_separate_top_layer() -> None:
     lines = [line(Word(2.0, 3.0, "текст"))]
 
@@ -205,7 +221,7 @@ def test_subtitles_config_defaults_match_spec() -> None:
     config = SubtitlesConfig()
 
     assert config.mode == "karaoke"
-    assert config.font_size == 68
-    assert config.outline_px == 5
+    assert config.font_size == 48
+    assert config.outline_px == 1
     assert 55 <= config.margin_v_percent <= 65
     assert config.max_lines == 2

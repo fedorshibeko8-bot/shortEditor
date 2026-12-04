@@ -4,7 +4,7 @@
 Правила ведения — в `AGENTS.md` §3–§5. Здесь только статусы и факты; обсуждения — в `docs/DECISIONS.md`.
 
 **Легенда статусов:** `todo` · `in_progress` · `blocked` · `review` · `done`
-**Последнее обновление:** 2026-11-30 · S3-06 (рендер одним проходом) готова; следующая задача S3-07.
+**Последнее обновление:** 2026-12-04 · S2-10 закрыта: набор недоступных админов обновляется каждые 10 минут, поэтому нажавший Start админ включается в рассылку без перезапуска. 432 теста зелёные; следующая задача S3-09.
 
 ---
 
@@ -14,11 +14,11 @@
 |---|---:|---:|---:|---:|---:|
 | 0. Каркас репозитория | 4 | 4 | 0 | 0 | 0 |
 | 1. Каркас приложения | 8 | 8 | 0 | 0 | 0 |
-| 2. Парсер | 5 | 5 | 0 | 0 | 0 |
-| 3. Конвейер | 10 | 6 | 0 | 0 | 4 |
-| 4. Публикация | 4 | 0 | 0 | 0 | 4 |
+| 2. Парсер | 10 | 10 | 0 | 0 | 0 |
+| 3. Конвейер | 11 | 8 | 0 | 0 | 3 |
+| 4. Публикация | 4 | 1 | 0 | 0 | 3 |
 | 5. Доработки | 4 | 0 | 0 | 0 | 4 |
-| **Итого** | **35** | **23** | **0** | **0** | **12** |
+| **Итого** | **41** | **31** | **0** | **0** | **10** |
 
 ---
 
@@ -218,6 +218,51 @@
   - [x] поздний клик по старой карточке не меняет статус (idempotent callback)
   - [x] просроченные не попадают в сводку как ручные отказы
 
+### S2-06 · Живой поллинг Twitch и фильтр по языку
+- status: done
+- owner: agent (WorkBuddy), 2026-12-03
+- depends on: S2-01, S2-02, S2-03
+- area: `src/shorteditor/parser/`, `src/shorteditor/bot/app.py`, `src/shorteditor/core/config.py`
+- контекст: источник по умолчанию — `html`: публичные страницы категорий открываются в headless Chromium, язык и период задаются в UI, карточки читаются из DOM. Helix остался опциональным fallback-драйвером (`parser.source: helix`). Ключи Twitch больше не обязательны при старте.
+- acceptance:
+  - [x] `ClipPoller`: `build_settings()` → `iter_clips(started_at = now − lookback_hours)` → `select_candidates()` → `create_clip(NEW)` → `send_candidate()`; для Helix дополнительно `get_games()`/`get_users()`
+  - [x] `parser_poll` зарегистрирован в `BotApplication.start()` с интервалом `parser.poll_interval_minutes`
+  - [x] ключ `parser.languages: list[str]` + правка `EDITABLE_FILTERS`; пусто = фильтр выключен
+  - [x] ошибки клиента/фильтра не роняют планировщик: лог + повтор на следующем тике
+  - [x] `max_candidates_per_poll` ограничивает карточки за один тик
+  - [x] тесты на дедупликацию, лимит, отказ клиента и Helix-ветку
+- дополнительно: `WebClipsClient` устойчив к переименованию CSS-классов (поиск по `a[href*="/clip/"]`), язык применяется через UI, период — query-фильтром; при деградации парсинга пишется `parser_poll_failed`.
+
+### S2-07 · Фильтр сексуального контента
+- status: done
+- owner: agent (WorkBuddy), 2026-12-02
+- depends on: S2-02
+- area: `src/shorteditor/parser/`, `src/shorteditor/core/config.py`
+- acceptance:
+  - [x] `parser.title_blocklist` — стоп-лист подстрок в заголовке, причина отказа `blocked_keyword`; редактируется из TG (`/filters set title_blocklist …`)
+  - [x] `parser.sexual_filter` — пороги `block_threshold` / `review_threshold`, валидация их порядка
+  - [x] `parser/nsfw.py`: `OnnxSexualChecker` (224×224, ImageNet-нормализация, 2 или 5 классов), `sexual_score()` суммирует hentai/porn/sexy
+  - [x] `select_candidates(..., sexual_filter=…)`: `BLOCKED` → отказ с причиной `sexual`, `REVIEW` → клип принят и попадает в `FilterResult.flagged`
+  - [x] отсутствие модели/рантайма/превью не блокирует клип (`None` = проверка не выполнялась)
+  - [x] `CandidateCard.warning` — пометка «проверь превью» в карточке
+  - [x] extra `[nsfw]` (`onnxruntime`, `pillow`, `numpy`); тесты идут без него
+- не сделано: подключение к живому поллингу — часть S2-06; файл модели `models/nsfw.onnx` в репозиторий не входит
+
+### S2-08 · Предмодерационная проверка языка речи и очистка журнала
+- status: done
+- owner: agent (WorkBuddy), 2026-12-03
+- depends on: S2-06, S2-07
+- area: `src/shorteditor/parser/language.py`, `src/shorteditor/parser/poller.py`, `src/shorteditor/storage/repository.py`, `src/shorteditor/bot/expiry.py`, `src/shorteditor/bot/app.py`, `core/config.py`
+- контекст: метка языка Twitch относится к стриму, а не к конкретному клипу, поэтому кириллица в заголовке отсекала не все иноязычные ролики. Дополнительно journal дедупликации и событий рос без ограничения.
+- acceptance:
+  - [x] `parser.journal_retention_days: 7`; задача `journal_cleanup` в планировщике удаляет `clips` и `events` старше срока, сравнивая ISO-временные метки
+  - [x] `parser.language_detection`: `enabled`, `model`, `segment_seconds: 10`, `min_probability`, `timeout_seconds`
+  - [x] `AudioLanguageDetector`: `yt-dlp -g` → `ffmpeg` вырезает 10 с из середины клипа в 16 кГц mono WAV → `faster-whisper.detect_language()`
+  - [x] `ClipPoller` вызывает проверку после фильтров и до отправки карточки админам; язык вне `parser.languages` или вероятность ниже порога → отказ
+  - [x] сбой/отсутствие модели, ffmpeg или прямой ссылки не блокирует клип: решение остаётся за уже применёнными фильтрами
+  - [x] тесты: очистка журнала, извлечение среднего сегмента, трёхзначный возврат `detect_language()`, отказ в поллере и неблокирующие ошибки; Ruff и полный pytest зелёные
+- нюанс: время проверки зависит от 10-секундного фрагмента и CPU-модели `tiny`; модель предварительно загружена в кэш Hugging Face на хосте
+
 ---
 
 ## Этап 3 · Конвейер
@@ -288,15 +333,15 @@
   - [x] `fps: auto`, не выше 60, с допустимым даунсемплом исходника 60 fps до 30 по конфигу
 
 ### S3-07 · Модерация №2 и переделка
-- status: todo
-- owner: —
+- status: done
+- owner: agent (WorkBuddy), 2026-12-01
 - depends on: S3-06, S1-04
-- area: `src/shorteditor/bot/handlers/review.py`
+- area: `src/shorteditor/bot/handlers.py`, `src/shorteditor/bot/review.py`, `src/shorteditor/bot/cards.py`, `src/shorteditor/pipeline/render.py`, `src/shorteditor/pipeline/cleanup.py`
 - acceptance:
-  - [ ] отправка видео + кнопки «Опубликовать»/«На переделку»/«Отказ»
-  - [ ] переделка: правка текста субтитров, karaoke on/off, хук → `rendering` без повторной транскрипции
-  - [ ] отказ → `rejected`, TEMP удаляется, автор не банится
-  - [ ] версии рендера сохраняются
+  - [x] отправка видео + кнопки «Опубликовать»/«На переделку»/«Отказ»
+  - [x] переделка: правка текста субтитров, karaoke on/off, хук → `rendering` без повторной транскрипции
+  - [x] отказ → `rejected`, TEMP удаляется, автор не банится
+  - [x] версии рендера сохраняются
 
 ### S3-08 · Обработка ошибок конвейера
 - status: todo
@@ -334,17 +379,20 @@
 
 ## Этап 4 · Публикация
 
-### S4-01 · Клиент R2 и загрузка
-- status: todo
-- owner: —
+### S4-01 · Хранилище готовых роликов в приватном Telegram-канале
+- status: done
+- owner: agent (WorkBuddy), 2026-12-03
 - depends on: S3-06, S1-01
-- area: `src/shorteditor/storage/r2.py`, `pipeline/publish.py`
+- area: `src/shorteditor/storage/telegram_publisher.py`, `bot/review.py`, `storage/database.py`
+- контекст: заказчик отказался от R2. Готовый рендер отправляется в приватный канал как **документ** (`sendDocument`), поэтому Telegram не пережимает видео. Поддержано несколько админов: `TELEGRAM_ADMIN_IDS` + старый `TELEGRAM_ADMIN_ID`.
 - acceptance:
-  - [ ] boto3 к R2, `YYYY/MM/DD/<clip_id>.mp4` + `meta.json`
-  - [ ] `meta.json`: автор, ссылка на клип, канал, дата, статус, версия
-  - [ ] ретраи, понятные ошибки; тест на замоканном S3
-  - [ ] генерация `meta.json` строго по схеме §3.8 ТЗ v1.2
-  - [ ] идемпотентная перезапись при повторной публикации версии
+  - [x] `sendDocument` в канал из `TELEGRAM_STORAGE_CHANNEL_ID`, без потери разрешения
+  - [x] в БД пишутся `storage_chat_id`, `storage_message_id`, `storage_file_id`, `storage_url`, `published_at` (схема v5)
+  - [x] ссылка вида `https://t.me/c/<id>/<message_id>` для админов канала
+  - [x] ошибка загрузки не закрывает модерацию: `PUBLISH_FAILED`, клип остаётся `sent_for_review`
+  - [x] ключи R2 больше не обязательны при старте
+  - [x] тесты на publisher, ссылку канала, мульти-админов и миграцию
+- примечание: старый R2-код не реализовывался; `parser.publish.provider` оставлен как `telegram`, ключи R2 удалены только из обязательных.
 
 ### S4-02 · Очистка TEMP и диск-гард в цикле
 - status: todo
@@ -463,4 +511,19 @@
 2026-11-30 · S3-04 · agent (OpenCode) · добавлен `pipeline/text.py`: `SubtitleLine` с таймкодами исходных слов, `normalize_word`, `remove_fillers` (включая многословные «как бы»), `collapse_repeats` (подряд идущие повторы/заикания), `split_into_lines` (жадно по словам, лимиты 25 символов / 6 слов, длинное слово остаётся отдельной строкой) и `postprocess`; филлеры вынесены в `subtitles.fillers` с дефолтным списком и шаблоном конфига; таймкоды не сдвигаются, эмодзи и дефисы не ломаются · проверено: 240 pytest passed локально, Ruff без замечаний, разбор `config.example.yaml`, 239 passed + 1 skipped в `python:3.11-slim` · не проверено: качество филлеров на живой русской речи · следующий шаг: S3-05 (генератор `.ass`)
 2026-11-30 · S3-05 · agent (OpenCode) · добавлен `pipeline/subtitles.py`: `format_ass_time` (`h:mm:ss.cc`), `sanitize_text` (вырезает эмодзи/символы вне шрифта, схлопывает пробелы), `escape_text` (нейтрализует `{ } \`), `group_lines` (до `max_lines` строк в одном событии через `\N`), `build_ass` (Script Info + стили Default/Hook + Dialogue; karaoke `\k` по словам, режим `lines` без тегов, `\an5\pos(540,1152)` из `margin_v_percent`, uppercase, хук отдельным слоем) и `write_ass`; добавлен `subtitles.karaoke_highlight_color` (пусто = как primary) · проверено: 260 pytest passed локально, Ruff без замечаний, сгенерированный `.ass` прогнан через ffmpeg/libass · не проверено: визуальные метрики на реальном кадре, прогон в `python:3.11-slim` · следующий шаг: S3-06 (рендер одним проходом)
 2026-11-30 · S3-06 · agent (OpenCode) · добавлен `pipeline/render.py`: `FfmpegRenderer` (ffprobe fps, один проход `filter_complex`: split → scale-cover + crop + gblur/boxblur → scale-contain → overlay → `ass=`, libx264/crf/AAC/faststart, cwd = каталог клипа, чтобы имя `.ass` не экранировать), `resolve_fps` (auto ≤ 60, даунсемпл 60→30 по `downsample_60fps_to_30`), `RenderStep` (`rendering`: transcript → `postprocess` → `build_ass` → рендер → сжатие crf+4 до 2 раз при превышении `max_size_mb` → `sent_for_review`), `run_command` получил `cwd`; шаг зарегистрирован в `BotApplication`; в `render` добавлены `directory`, `ffmpeg_binary`, `ffprobe_binary`, `timeout_seconds`, `downsample_60fps_to_30` · проверено: 288 pytest passed локально, включая реальный рендер 1-секундного синтетического клипа (1080×1920, 30 fps, ffmpeg 9.0.2), Ruff без замечаний · не проверено: живой Twitch-клип, качество картинки/субтитров на реальном кадре, время рендера 30–60 с клипа на 2 vCPU, прогон в `python:3.11-slim` · следующий шаг: S3-07 (модерация №2 и переделка)
+2026-12-01 · S3-07 · agent (WorkBuddy) · модерация №2: `bot/cards.py` (`ReviewAction`, клавиатура «Опубликовать/На переделку/Отказ» + панель переделки, `parse_review_callback`, подпись с версией и размером), `bot/notifications.py` (`TelegramReviewNotifier.send_for_review`: видео, документ при >50 МБ), `bot/review.py` (решения `publish_clip`/`reject_clip`/`request_revision`, переключение karaoke, установка/снятие хука, проверка правки текста по числу слов), `bot/handlers.py` (callback-роутер `review:*` и FSM `ReviewStates` для ввода текста/хука), `pipeline/cleanup.py` (`ClipCleaner` с защитой от выхода за пределы каталога), `pipeline/render.py` (версии `data/rendered/<clip_id>/v<N>/`, применение `RenderOptions`, переиспользование неотправленного рендера, вызов `ReviewNotifier`), `pipeline/text.py` (`override_lines`, `validate_text_override`), `storage/repository.py` (`RenderOptions`/`RenderRecord`, `save/load/clear_render_options`, `begin_render`/`complete_render`/`mark_render_delivered`/`latest_render`/`list_renders`, `finish_review`, атомарный `request_revision`), миграция v4 (`render_options`) · ADR D-035…D-037 · проверено: 331 pytest passed локально (два полных прогона подряд, +43 новых теста), Ruff без замечаний, `compileall` на Python 3.12, импорт `shorteditor.bot.app` · не проверено: живой Telegram (отправка видео, кнопки, FSM-ввод), реальный рендер второй версии на клипе, прогон в `python:3.11-slim` и Docker (демон не запущен), загрузка в R2 (S4-01) · следующий шаг: S3-08 (обработка ошибок конвейера)
+2026-12-01 · verify/S3-07 · agent (WorkBuddy) · PR [#5](https://github.com/fedorshibeko8-bot/shortEditor/pull/5) открыт, CI на GitHub (`Ruff and pytest`, Python 3.11) зелёный за 28 s — закрывает пробел с локальным прогоном только на 3.15 · не проверено: живой Telegram, реальный рендер второй версии, Docker-образ (демон не запущен) · следующий шаг: merge PR #5, затем S3-08
+2026-12-01 · demo (S3-07 ветка) · agent (WorkBuddy) · добавлен локальный демо-прогон без Telegram/Twitch/R2 (ADR D-038): пакет `src/shorteditor/demo/` (`ScriptedProvider` на протоколе `TranscriptionProvider`, `ConsoleReviewer` на протоколе `ReviewNotifier`, `stage_clip` вместо `yt-dlp`, `make_sample_clip` через ffmpeg, `runner.run_demo` с интерактивной модерацией) и CLI `scripts/demo_run.py` (`--input/--text/--mode/--hook/--decision`); найден и исправлен реальный дефект S3-06 (ADR D-039): ffmpeg запускается с `cwd` каталога версии и получал относительный путь к исходнику — теперь пути абсолютные, регрессия закреплена тестом · проверено: сквозной прогон на этой машине (клип → аудио → скриптовый ASR → реальный ffmpeg-рендер 1080×1920 → модерация №2 → published), переделка karaoke off + хук → `v2` → published, кадры проверены визуально, 347 pytest passed, Ruff без замечаний · не проверено: живой Telegram и aiogram-хендлеры, реальный ASR, Docker · следующий шаг: заменить заглушки реальными ключами, затем S3-08
+2026-12-01 · ASR (S3-03 доработка, ветка S3-07) · agent (WorkBuddy) · реальный faster-whisper подключён к демо-прогону: флаг `--asr real` в `scripts/demo_run.py` и `DemoOptions.asr`, `_build_transcriber` в `demo/runner.py`; обойдена несовместимость faster-whisper 1.1–1.2 с PyAV 19 (ADR D-040): `load_wav_samples()` декодирует 16 кГц mono WAV через stdlib `wave` в `numpy.float32`, whisper получает сэмплы вместо пути, протокол `TranscriptionProvider` не изменился; `requests` и `numpy` добавлены в extra `asr` (faster-whisper импортирует `requests`, но не объявляет его, а `huggingface_hub>=1` больше не тянет его транзитивно), `numpy` — ещё и в `test`; размер субтитров уменьшен на ~30 % по просьбе заказчика (`subtitles.font_size` 68 → 48, `hook.font_size` 56 → 40) · проверено: живой клип Twitch `t2x2` (GTA V, 2560×1440 HEVC 60 fps, 26.4 с) — 58 слов за ~20 с, текст совпадает с речью, рендер 1080×1920 60 fps 18.96 МБ, цикл до `published`, кадр проверен визуально (2 строки, karaoke `\k` по реальным таймкодам), 349 pytest passed, Ruff без замечаний · не проверено: время ASR и рендера на 2 vCPU сервера, качество на шумной/быстрой речи, живой Telegram · следующий шаг: заменить заглушки реальными ключами (Telegram/Twitch/R2), затем S3-08
+2026-12-02 · субтитры под видео (доработка S3-06, ADR D-041) · agent (WorkBuddy) · по просьбе заказчика субтитры перенесены с картинки на размытую полосу под исходником: `VideoRenderer.probe_fps` → `probe` с `SourceInfo(fps, width, height)` (ffprobe `-of json`, `parse_probe_output`), `contained_bounds()` и `subtitle_center_y()` в `pipeline/render.py`, `build_ass(center_y=...)`, новые ключи `subtitles.placement` (`below_video`/`percent`), `gap_px`, `bottom_margin_px` · проверено: покадровый рендер 16:9-клипа (видео y 656–1264, блок субтитров по центру y 1362, верх на 1304 — вплотную под кадром), кадр просмотрен визуально и одобрен заказчиком — текст не заходит на картинку; тесты на геометрию, откат для вертикальных исходников и разбор ffprobe · не проверено: вертикальные и 4:5 исходники реальным рендером (только unit), живой Telegram · следующий шаг: заменить заглушки реальными ключами, затем S3-08
 ```
+2026-12-02 · шрифт субтитров (доработка S3-06, ADR D-042) · agent (WorkBuddy) · по просьбе заказчика («сделай как на фото») гарнитура субтитров заменена с Montserrat ExtraBold на **Roboto Medium**, обводка уменьшена с 5 до 1 px; выяснилось, что Montserrat/Inter на машине не установлены и libass молча подставлял системный шрифт, поэтому конфиг не совпадал с кадром · шрифт добавлен в репозиторий (`assets/fonts/Roboto-Medium.ttf`, Apache 2.0 + LICENSE.txt), новый ключ `subtitles.fonts_dir`, `FfmpegRenderer(fonts_dir=…)`, `fonts_dir_argument()` считает путь относительно каталога версии, `build_filter_graph()` собирает `ass=…:fontsdir=…`, `docker/Dockerfile` копирует `assets/` · проверено: `twitch_clip-10` → 1080×1920, 60 fps, 26.4 с, 19.4 МБ, `published`, кадр на 8-й секунде просмотрен (medium-начертание, тонкий кант, текст под видео); 359 тестов и Ruff зелёные · не проверено: пересборка Docker-образа (демон не запущен), вёрстка на других гарнитурах · следующий шаг: заменить заглушки реальными ключами (Telegram/Twitch/R2), затем S3-08
+2026-12-02 · окно поиска клипов (уточнение U-10) · agent (WorkBuddy) · по просьбе заказчика окно поиска расширено с 24 ч до недели: `parser.lookback_hours` 24 → 168 в `core/config.py` и `config.example.yaml`, SPEC §3.1 обновлён, ожидание в `test_config.py` добавлено · заодно зафиксирован разрыв: фильтры, клиент Helix, карточка кандидата и TTL готовы, но в планировщике зарегистрированы только `disk_check` и `candidate_ttl_scan`, поэтому живой бот в Twitch не ходит — заведена задача S2-06 (поллер + `parser.languages`) · проверено: `test_config.py` и `test_filters.py` зелёные, Ruff чистый · следующий шаг: S2-06, затем реальные ключи
+2026-12-02 · ссылка на клип в карточке (доработка S2-03) · agent (WorkBuddy) · по просьбе заказчика админ получает прямую ссылку на клип: в `format_card()` вместо скрытого анкора «Ссылка на клип» печатается сам URL (виден и копируется, остаётся кликабельным), в `build_keyboard()` добавлен ряд с URL-кнопкой «🎬 Открыть на Twitch», `send_candidate()` передаёт `clip_url` · ссылка по-прежнему проходит через `_safe_clip_url()`: только http/https, небезопасные схемы не попадают ни в текст, ни в кнопку · проверено: 25 тестов карточек и полный прогон зелёные, Ruff чистый · не проверено: вёрстка в живом Telegram (карточки шлёт ещё не подключённый поллер, S2-06) · следующий шаг: S2-06
+2026-12-02 · S2-07 (фильтр сексуального контента) · agent (WorkBuddy) · заказчик: нагота и «стрипуха» запрещены, остальное 18+ (преступления, жестокость) разрешено, кнопка бана канала не нужна · добавлены `parser.title_blocklist` (стоп-лист подстрок, причина `blocked_keyword`, правится из TG), `parser.sexual_filter` (`block_threshold` 0.6 / `review_threshold` 0.3), модуль `parser/nsfw.py` с `OnnxSexualChecker` (224×224, ImageNet-нормализация, 2 или 5 классов, сумма hentai/porn/sexy), `select_candidates(sexual_filter=…)` с `FilterResult.flagged`, `CandidateCard.warning` для пометки в карточке, extra `[nsfw]` · отказ модели не блокирует клип (`None` = проверка не выполнялась) · проверено: 384 теста и Ruff зелёные, отдельно 15 тестов `test_nsfw.py` · не проверено: реальная модель `models/nsfw.onnx` (в репозиторий не входит), подключение к поллингу (S2-06) · следующий шаг: S2-06
+2026-12-03 · S2-08 (язык речи + очистка журнала) · agent (WorkBuddy) · по просьбе заказчика добавлены: очистка `clips`/`events` старше `parser.journal_retention_days: 7` задачей `journal_cleanup` и предварительная проверка языка речи — `yt-dlp -g`, 10 с из середины через ffmpeg, `faster-whisper tiny.detect_language()`, отказ до отправки карточки админам. Исправлены два найденных при валидации дефекта: иной формат временных меток в SQL очистки и неверная сигнатура `detect_language()` (возвращает 3 значения) / отсутствие `ffmpeg_binary` в `DownloadConfig`. · проверено: 410 pytest, Ruff чистый, модель `tiny` загружена в кэш Hugging Face · не проверено: живой клип с реальной речью (бот остановлен) · следующий шаг: запустить бота и посмотреть первые карточки с новым фильтром
+2026-12-03 · hotfix S2-08 (ошибка `cannot run yt-dlp`) · agent (WorkBuddy) · бот был запущен как `.venv312/Scripts/python.exe -m shorteditor.bot`, поэтому каталог `Scripts` не попал в `PATH`: `asyncio.create_subprocess_exec("yt-dlp", …)` падал с WinError 2, а исключение из `_media_url()` не перехватывалось и роняло весь `parser_poll`. `run_command()` теперь резолвит бинарь через `shutil.which()` и каталог интерпретатора; `AudioLanguageDetector.detect()` и `ClipPoller.__call__()` перехватывают ошибки языковой проверки и продолжают тик. · проверено: `yt-dlp --version` через `run_command()` из venv без активации, 413 pytest и Ruff зелёные, бот перезапущен (`bot_started`, polling активен) · не проверено: живой клип с речью · следующий шаг: дождаться карточек от очередного тика парсера
+2026-12-03 · S2-08 (причина пустых карточек) · agent (WorkBuddy) · разбор тика `parser_poll` показал `found=16, accepted=0`: 15 клипов отсекались эвристикой «кириллица в заголовке» хотя речь может быть русской, ещё 4 старых и 1 по стоп-слову. Эвристика понижена до fallback при `language_detection.enabled: false`; основным фильтром стала проверка речи. В лог `parser_poll_succeeded` добавлены `rejection_reasons`. Повторный диагностический прогон: 11 клипов уже в БД (`duplicate`), 4 `too_old`, 1 `blocked_keyword` — новых клипов в категории сейчас нет. · проверено: 414 pytest и Ruff зелёные, бот перезапущен с исправлением · не проверено: живой клип с русской речью · следующий шаг: дождаться появления новых клипов в GTA VI или расширить категории
+2026-12-04 · S2-09 (карточки не доходили до админов) · agent (WorkBuddy) · разбор клипа `AbstruseAggressiveTofuTBTacoRight-5wuIPuxm6tOUqzNp`: он был предложен 2026-12-03 в 11:56 МСК и лежит в БД как `sent_to_admin`, но `getChat` для `1389758957` и `1825876129` возвращает `chat not found` — эти админы ни разу не нажали Start, поэтому карточки уходили только одному (`7846135495`). Второй дефект: `existing_clip_ids()` считал `new` дубликатом, поэтому клип, чья карточка не дошла никому, больше никогда не предлагался (в БД застрял `Monsieur Handcock 💀`). Добавлены `bot/admin_health.py` (`find_unreachable_admins`, вызов при старте), лог `candidate_card_delivery_failed` по каждому чату и параметр `existing_clip_ids(..., skip_new=True)` в `select_candidates`. Исправлена пара `chat_id`/`message_id` в `mark_sent_to_admin`: раньше писался `ids[0]` даже если карточку получил другой админ, из-за чего TTL-истечение правила несуществующее сообщение. · проверено: 419 pytest и Ruff зелёные, при старте бот пишет `admin_chat_unreachable` для двух ID · не проверено: доставка после того, как второй и третий админы нажмут Start · следующий шаг: админам `1389758957` и `1825876129` открыть бота и нажать Start
+2026-12-04 · S3-08 (субтитры теряли начало ролика) · agent (WorkBuddy) · на клипе «Марио 200» субтитры начинались с 9.84 с при живой речи с 0-й секунды. Причина двойная: `medium` с `condition_on_previous_text=True` иногда пропускает первый сегмент, а гейт качества выбрасывал корректный полный транскрипт `large-v3` из-за `no_speech_prob=0.83` (на громком игровом фоне whisper помечает речь как тишину). Исправлено: провайдер декодирует с `condition_on_previous_text=False`; добавлены `leading_energy_db()`/`starts_late()` (потеря начала при живом звуке — повод для второго прохода, но не повод терять клип) и `covers_audio()` (претензия `high_no_speech_prob` игнорируется, если слова покрывают ролик от начала до конца). Побочно: `TelegramReviewNotifier` и `TelegramNotifier` больше не падают на недоступном админе и пропускают известных недоступных — иначе переход в `sent_for_review` откладывался на 45 с и кнопка «Опубликовать» на уже доставленной карточке отвечала отказом. · проверено: 429 pytest и Ruff зелёные, клип пересобран — 63 слова с 0.00 с, субтитры с 0:00.00, доставлен на модерацию №2 · не проверено: нажатие «Опубликовать» после пересборки · следующий шаг: опубликовать пересобранный ролик
+2026-12-04 · S2-10 (админ нажал Start после запуска) · agent (WorkBuddy) · `fringehat` (1825876129) стал доступен, но бот держал его в `skip_ids` с момента старта и продолжал пропускать. Добавлен `AdminReachability` с обновлением на месте, задача `admin_health` каждые 10 минут, логи переходов `admin_chat_reachable`/`admin_chat_lost`; `ClipPoller` тоже пропускает недоступных админов, чтобы не плодить предупреждения на каждой карточке. · проверено: 432 pytest и Ruff зелёные, при старте в логе остался один недоступный админ (1389758957) · не проверено: доставка карточки `fringehat` вживую · следующий шаг: дождаться следующего тика парсера

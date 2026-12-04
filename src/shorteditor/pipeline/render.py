@@ -1,40 +1,114 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from shorteditor.core.config import RenderConfig, SubtitlesConfig
-from shorteditor.core.statuses import ClipStatus
+from shorteditor.core.statuses import ClipStatus, RenderStatus
 from shorteditor.pipeline.download import SOURCE_FILENAME, CommandResult, run_command
 from shorteditor.pipeline.subtitles import build_ass, write_ass
-from shorteditor.pipeline.text import postprocess
-from shorteditor.pipeline.transcribe import words_from_json
-from shorteditor.storage.repository import ClipRepository
+from shorteditor.pipeline.text import SubtitleLine, override_lines, postprocess
+from shorteditor.pipeline.transcribe import Word, words_from_json
+from shorteditor.storage.repository import ClipRepository, RenderOptions, RenderRecord
 
 RENDER_FILENAME = "render.mp4"
 ASS_FILENAME = "subtitles.ass"
 MAX_FPS = 60
+SUPPORTED_SUBTITLE_MODES = frozenset({"karaoke", "lines"})
+# Ниже этого зазора под исходником субтитры не помещаются без наезда на видео,
+# и мы откатываемся к `margin_v_percent`.
+MIN_BELOW_VIDEO_GAP_PX = 120
+LINE_HEIGHT_RATIO = 1.2
 
 
 class RenderError(RuntimeError):
     """The clip could not be rendered into a valid vertical video."""
 
 
+@dataclass(frozen=True, slots=True)
+class SourceInfo:
+    """What the renderer needs to know about the source to lay out the frame."""
+
+    fps: float
+    width: int = 0
+    height: int = 0
+
+
 class VideoRenderer(Protocol):
     """Replaceable ffmpeg backend; tests use a stub that writes a dummy file."""
 
-    async def probe_fps(self, source: Path) -> float: ...
+    async def probe(self, source: Path) -> SourceInfo: ...
 
     async def render(self, source: Path, output: Path, *, fps: int | None) -> Path: ...
 
     async def shrink(self, output: Path, *, crf: int) -> Path: ...
 
 
+class ReviewNotifier(Protocol):
+    """Delivers a finished render to the admin (moderation #2).
+
+    Implemented in the bot layer so the pipeline stays free of Telegram markup.
+    """
+
+    async def send_for_review(self, clip_id: str, video: Path, *, version: int) -> None: ...
+
+
 def render_directory(config: RenderConfig, clip_id: str) -> Path:
+    """Per-clip root; every render version lives in its own subdirectory."""
     return Path(config.directory) / clip_id
+
+
+def render_version_directory(config: RenderConfig, clip_id: str, version: int) -> Path:
+    if version < 1:
+        raise ValueError("version must be at least 1")
+    return render_directory(config, clip_id) / f"v{version}"
+
+
+def effective_subtitles_config(
+    config: SubtitlesConfig,
+    options: RenderOptions | None,
+) -> SubtitlesConfig:
+    """Apply moderation #2 overrides on top of the configured subtitle style."""
+    if options is None:
+        return config
+    updates: dict[str, object] = {}
+    if options.subtitles_mode is not None:
+        if options.subtitles_mode not in SUPPORTED_SUBTITLE_MODES:
+            raise RenderError(f"unsupported subtitles mode: {options.subtitles_mode}")
+        updates["mode"] = options.subtitles_mode
+    if options.hook_text is not None:
+        hook_text = options.hook_text.strip()
+        updates["hook"] = config.hook.model_copy(
+            update={"enabled": bool(hook_text), "text": hook_text}
+        )
+    return config.model_copy(update=updates) if updates else config
+
+
+def build_lines(
+    words: list[Word],
+    config: SubtitlesConfig,
+    options: RenderOptions | None,
+) -> list[SubtitleLine]:
+    """Post-process the transcript, then apply an admin text rewrite if any."""
+    lines = postprocess(
+        words,
+        max_chars_per_line=config.max_chars_per_line,
+        max_words_per_line=config.max_words_per_line,
+        fillers=config.fillers,
+    )
+    if options is None or options.text_override is None:
+        return lines
+    return override_lines(
+        lines,
+        options.text_override,
+        max_chars_per_line=config.max_chars_per_line,
+        max_words_per_line=config.max_words_per_line,
+    )
 
 
 def resolve_fps(source_fps: float, config: RenderConfig) -> int | None:
@@ -50,9 +124,86 @@ def resolve_fps(source_fps: float, config: RenderConfig) -> int | None:
     return None
 
 
-def build_filter_graph(config: RenderConfig, *, fps: int | None) -> str:
+def contained_bounds(
+    frame_width: int,
+    frame_height: int,
+    source_width: int,
+    source_height: int,
+) -> tuple[int, int]:
+    """Top and bottom edge of a `contain`-scaled source inside the vertical frame."""
+    if source_width <= 0 or source_height <= 0:
+        return 0, frame_height
+    if source_width * frame_height >= source_height * frame_width:
+        scaled_height = round(frame_width * source_height / source_width)
+    else:
+        scaled_height = frame_height
+    scaled_height = max(1, min(scaled_height, frame_height))
+    top = (frame_height - scaled_height) // 2
+    return top, top + scaled_height
+
+
+def subtitle_center_y(
+    config: SubtitlesConfig,
+    render_config: RenderConfig,
+    source: SourceInfo,
+    *,
+    block_lines: int | None = None,
+) -> int | None:
+    """Vertical centre for the subtitle block, `None` to use `margin_v_percent`.
+
+    With `placement: below_video` the block hangs directly under the source, on
+    the blurred background: its top edge sits `gap_px` below the picture. When
+    the source is tall enough that no usable gap is left (vertical clips), the
+    caller falls back to the percentage position.
+    """
+    if config.placement != "below_video":
+        return None
+    frame_height = render_config.height
+    _top, bottom = contained_bounds(
+        render_config.width, frame_height, source.width, source.height
+    )
+    available = frame_height - bottom
+    if available < MIN_BELOW_VIDEO_GAP_PX:
+        return None
+    lines = max(1, block_lines or config.max_lines)
+    half = round(config.font_size * LINE_HEIGHT_RATIO * lines / 2)
+    highest = frame_height - config.bottom_margin_px - half
+    preferred = bottom + config.gap_px + half
+    if preferred > highest:
+        return None
+    return preferred
+
+
+def fonts_dir_argument(fonts_dir: Path | None, workdir: Path) -> str | None:
+    """Path for the `fontsdir` option of the `ass` filter, `None` when unused.
+
+    ffmpeg runs with `cwd` = version directory, so the font path is passed
+    relative to it: that keeps the filtergraph free of Windows drive letters and
+    of the escaping they would need.
+    """
+    if fonts_dir is None or not fonts_dir.is_dir():
+        return None
+    try:
+        relative = os.path.relpath(fonts_dir.resolve(), workdir)
+    except ValueError:  # different drives on Windows
+        relative = str(fonts_dir.resolve())
+    value = Path(relative).as_posix()
+    if ":" in value:
+        value = value.replace(":", r"\:")
+    return value
+
+
+def build_filter_graph(
+    config: RenderConfig,
+    *,
+    fps: int | None,
+    fonts_dir: str | None = None,
+) -> str:
     """Blurred full-frame copy + untouched source (contain) + burned-in subtitles."""
     width, height = config.width, config.height
+    subtitle_filter = f"ass={ASS_FILENAME}"
+    if fonts_dir is not None:
+        subtitle_filter = f"ass={ASS_FILENAME}:fontsdir={fonts_dir}"
     chains: list[str] = []
     if config.background_blur.enabled:
         blur = config.background_blur
@@ -77,9 +228,9 @@ def build_filter_graph(config: RenderConfig, *, fps: int | None) -> str:
         )
     if fps is not None:
         chains.append(f"[base]fps={fps}[fpsv]")
-        chains.append(f"[fpsv]ass={ASS_FILENAME}[vout]")
+        chains.append(f"[fpsv]{subtitle_filter}[vout]")
     else:
-        chains.append(f"[base]ass={ASS_FILENAME}[vout]")
+        chains.append(f"[base]{subtitle_filter}[vout]")
     return ";".join(chains)
 
 
@@ -89,6 +240,7 @@ def build_render_command(
     config: RenderConfig,
     *,
     fps: int | None,
+    fonts_dir: str | None = None,
 ) -> list[str]:
     return [
         config.ffmpeg_binary,
@@ -100,7 +252,7 @@ def build_render_command(
         "-i",
         str(source),
         "-filter_complex",
-        build_filter_graph(config, fps=fps),
+        build_filter_graph(config, fps=fps, fonts_dir=fonts_dir),
         "-map",
         "[vout]",
         "-map",
@@ -168,6 +320,25 @@ def parse_frame_rate(payload: str) -> float:
     return fps
 
 
+def parse_probe_output(payload: str) -> SourceInfo:
+    """Read `width`/`height`/`r_frame_rate` out of ffprobe JSON output."""
+    try:
+        streams = json.loads(payload)["streams"]
+        stream = streams[0]
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        raise RenderError(f"cannot parse ffprobe output: {payload[:200]!r}") from exc
+    try:
+        width = int(stream["width"])
+        height = int(stream["height"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RenderError(f"ffprobe reported no frame size: {payload[:200]!r}") from exc
+    return SourceInfo(
+        fps=parse_frame_rate(str(stream.get("r_frame_rate") or "")),
+        width=width,
+        height=height,
+    )
+
+
 def _command_failure(action: str, result: CommandResult) -> RenderError:
     tail = (result.stderr or result.stdout).strip().splitlines()[-3:]
     detail = " | ".join(line.strip() for line in tail) or f"exit code {result.returncode}"
@@ -177,10 +348,11 @@ def _command_failure(action: str, result: CommandResult) -> RenderError:
 class FfmpegRenderer:
     """One-pass ffmpeg renderer: blur background, contain source, burn `ass=`."""
 
-    def __init__(self, config: RenderConfig) -> None:
+    def __init__(self, config: RenderConfig, *, fonts_dir: Path | None = None) -> None:
         self.config = config
+        self.fonts_dir = fonts_dir
 
-    async def probe_fps(self, source: Path) -> float:
+    async def probe(self, source: Path) -> SourceInfo:
         result = await run_command(
             [
                 self.config.ffprobe_binary,
@@ -189,23 +361,35 @@ class FfmpegRenderer:
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=r_frame_rate",
+                "stream=width,height,r_frame_rate",
                 "-of",
-                "default=nw=1:nk=1",
+                "json",
                 str(source),
             ],
             self.config.timeout_seconds,
         )
         if result.returncode != 0:
             raise _command_failure("ffprobe", result)
-        return parse_frame_rate(result.stdout)
+        return parse_probe_output(result.stdout)
 
     async def render(self, source: Path, output: Path, *, fps: int | None) -> Path:
-        output.parent.mkdir(parents=True, exist_ok=True)
+        # ffmpeg runs with cwd = output.parent so `ass=subtitles.ass` needs no
+        # escaping; both paths must therefore be absolute, otherwise a relative
+        # source resolves against the wrong directory.
+        absolute_source = Path(source).resolve()
+        absolute_output = Path(output).resolve()
+        absolute_output.parent.mkdir(parents=True, exist_ok=True)
+        fonts = fonts_dir_argument(self.fonts_dir, absolute_output.parent)
         result = await run_command(
-            build_render_command(source, output, self.config, fps=fps),
+            build_render_command(
+                absolute_source,
+                absolute_output,
+                self.config,
+                fps=fps,
+                fonts_dir=fonts,
+            ),
             self.config.timeout_seconds,
-            cwd=output.parent,
+            cwd=absolute_output.parent,
         )
         if result.returncode != 0:
             raise _command_failure("ffmpeg render", result)
@@ -225,7 +409,13 @@ class FfmpegRenderer:
 
 
 class RenderStep:
-    """Worker step: `rendering` -> .ass + one ffmpeg pass -> `sent_for_review`."""
+    """Worker step: `rendering` -> versioned render -> admin review.
+
+    Each run produces a new version directory (`v1`, `v2`, …), so a revision
+    never overwrites the copy the admin already watched. A render that finished
+    but was not delivered yet is reused instead of re-encoded, which keeps
+    Telegram retries cheap.
+    """
 
     def __init__(
         self,
@@ -235,12 +425,14 @@ class RenderStep:
         subtitles_config: SubtitlesConfig,
         *,
         downloads_directory: str | Path,
+        review_notifier: ReviewNotifier | None = None,
     ) -> None:
         self.repository = repository
         self.renderer = renderer
         self.render_config = render_config
         self.subtitles_config = subtitles_config
         self.downloads_directory = Path(downloads_directory)
+        self.review_notifier = review_notifier
         self._logger = logging.getLogger(__name__)
 
     async def __call__(self, clip_id: str) -> None:
@@ -262,29 +454,90 @@ class RenderStep:
         if not source.is_file():
             raise RenderError(f"source video is missing for clip {clip_id}")
 
-        workdir = render_directory(self.render_config, clip_id)
-        workdir.mkdir(parents=True, exist_ok=True)
-        lines = postprocess(
-            words,
-            max_chars_per_line=self.subtitles_config.max_chars_per_line,
-            max_words_per_line=self.subtitles_config.max_words_per_line,
-            fillers=self.subtitles_config.fillers,
+        options = await self.repository.load_render_options(clip_id)
+        subtitles_config = effective_subtitles_config(self.subtitles_config, options)
+        lines = build_lines(words, subtitles_config, options)
+
+        record = await self._undelivered_render(clip_id)
+        if record is None:
+            record = await self.repository.begin_render(clip_id)
+            output = await self._render(
+                clip_id,
+                record.version,
+                source,
+                lines,
+                subtitles_config,
+                duration_sec=clip.duration_sec,
+            )
+        else:
+            output = Path(record.file_path or "")
+            self._logger.info(
+                "render_reused",
+                extra={
+                    "event": "render_reused",
+                    "clip_id": clip_id,
+                    "stage": "rendering",
+                    "version": record.version,
+                },
+            )
+
+        if self.review_notifier is not None:
+            await self.review_notifier.send_for_review(clip_id, output, version=record.version)
+
+        await self.repository.transition(clip_id, ClipStatus.SENT_FOR_REVIEW)
+        await self.repository.mark_render_delivered(clip_id, record.version)
+        self._logger.info(
+            "render_succeeded",
+            extra={
+                "event": "render_succeeded",
+                "clip_id": clip_id,
+                "stage": "rendering",
+                "version": record.version,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "size_mb": round(output.stat().st_size / (1024 * 1024), 2),
+                "subtitles_mode": subtitles_config.mode,
+            },
         )
+
+    async def _undelivered_render(self, clip_id: str) -> RenderRecord | None:
+        """A version rendered but never sent to the admin — reuse it."""
+        latest = await self.repository.latest_render(clip_id)
+        if latest is None or latest.status is not RenderStatus.RENDERED:
+            return None
+        if not latest.file_path or not Path(latest.file_path).is_file():
+            return None
+        return latest
+
+    async def _render(
+        self,
+        clip_id: str,
+        version: int,
+        source: Path,
+        lines: list[SubtitleLine],
+        subtitles_config: SubtitlesConfig,
+        *,
+        duration_sec: float | None,
+    ) -> Path:
+        workdir = render_version_directory(self.render_config, clip_id, version)
+        workdir.mkdir(parents=True, exist_ok=True)
+        source_info = await self.renderer.probe(source)
+        center_y = subtitle_center_y(subtitles_config, self.render_config, source_info)
         write_ass(
             workdir / ASS_FILENAME,
             build_ass(
                 lines,
-                self.subtitles_config,
+                subtitles_config,
                 width=self.render_config.width,
                 height=self.render_config.height,
+                center_y=center_y,
             ),
         )
 
-        fps = resolve_fps(await self.renderer.probe_fps(source), self.render_config)
+        fps = resolve_fps(source_info.fps, self.render_config)
         output = workdir / RENDER_FILENAME
         try:
             await self.renderer.render(source, output, fps=fps)
-            output = await self._fit_size(output)
+            output, crf = await self._fit_size(output)
         except Exception:
             output.unlink(missing_ok=True)
             raise
@@ -292,26 +545,41 @@ class RenderStep:
         if not output.is_file() or output.stat().st_size == 0:
             raise RenderError(f"ffmpeg produced no output for clip {clip_id}")
 
-        await self.repository.transition(clip_id, ClipStatus.SENT_FOR_REVIEW)
+        hook = subtitles_config.hook
+        await self.repository.complete_render(
+            clip_id,
+            version,
+            file_path=str(output),
+            width=self.render_config.width,
+            height=self.render_config.height,
+            fps=str(fps if fps is not None else round(source_info.fps, 3)),
+            duration_sec=duration_sec,
+            size_bytes=output.stat().st_size,
+            crf=crf,
+            subtitles_mode=subtitles_config.mode,
+            hook_text=hook.text if hook.enabled and hook.text else None,
+        )
         self._logger.info(
-            "render_succeeded",
+            "subtitles_positioned",
             extra={
-                "event": "render_succeeded",
+                "event": "subtitles_positioned",
                 "clip_id": clip_id,
                 "stage": "rendering",
-                "duration_ms": round((time.monotonic() - started) * 1000),
-                "fps": fps,
-                "size_mb": round(output.stat().st_size / (1024 * 1024), 2),
+                "placement": subtitles_config.placement,
+                "center_y": center_y,
+                "source_width": source_info.width,
+                "source_height": source_info.height,
             },
         )
+        return output
 
-    async def _fit_size(self, output: Path) -> Path:
+    async def _fit_size(self, output: Path) -> tuple[Path, int]:
         limit = self.render_config.max_size_mb * 1024 * 1024
         crf = self.render_config.crf
         for _ in range(self.render_config.max_size_retries):
             size = output.stat().st_size if output.is_file() else 0
             if size <= limit:
-                return output
+                return output, crf
             crf += self.render_config.crf_step
             output = await self.renderer.shrink(output, crf=crf)
             self._logger.info(
@@ -335,4 +603,4 @@ class RenderStep:
                     "limit_mb": self.render_config.max_size_mb,
                 },
             )
-        return output
+        return output, crf

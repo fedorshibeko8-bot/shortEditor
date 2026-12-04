@@ -4,7 +4,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 
 async def initialize_database(database_path: str | Path) -> None:
@@ -36,6 +36,11 @@ async def initialize_database(database_path: str | Path) -> None:
                 duration_sec REAL,
                 views INTEGER,
                 created_at TEXT,
+                storage_chat_id INTEGER,
+                storage_message_id INTEGER,
+                storage_file_id TEXT,
+                storage_url TEXT,
+                published_at TEXT,
                 sent_to_admin_at TEXT,
                 card_chat_id INTEGER,
                 card_message_id INTEGER,
@@ -60,6 +65,11 @@ async def initialize_database(database_path: str | Path) -> None:
             ("rejection_reason", "TEXT"),
             ("worker_claim", "TEXT"),
             ("claimed_at", "TEXT"),
+            ("storage_chat_id", "INTEGER"),
+            ("storage_message_id", "INTEGER"),
+            ("storage_file_id", "TEXT"),
+            ("storage_url", "TEXT"),
+            ("published_at", "TEXT"),
         ):
             if name not in columns:
                 await db.execute(f"ALTER TABLE clips ADD COLUMN {name} {definition}")
@@ -130,6 +140,32 @@ async def initialize_database(database_path: str | Path) -> None:
             await db.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
                 (2,),
+            )
+        if current_version < 3:
+            # v3 added the moderation-card columns (`card_chat_id`, ...) via the
+            # ALTER loop above; only the marker is missing.
+            await db.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
+                (3,),
+            )
+        if current_version < 4:
+            # Moderation #2 revision options: applied by the next render, so the
+            # admin can change text/karaoke/hook without repeating ASR (SPEC §3.7).
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS render_options (
+                    clip_id TEXT PRIMARY KEY,
+                    text_override TEXT,
+                    subtitles_mode TEXT,
+                    hook_text TEXT,
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    FOREIGN KEY (clip_id) REFERENCES clips(clip_id) ON DELETE CASCADE
+                )
+                """
+            )
+            await db.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
+                (4,),
             )
         if current_version < SCHEMA_VERSION:
             await db.execute(

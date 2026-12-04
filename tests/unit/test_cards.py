@@ -13,6 +13,7 @@ from shorteditor.bot.cards import (
     format_card,
     parse_callback,
     send_candidate,
+    send_candidate_to_admins,
 )
 from shorteditor.bot.handlers import DecisionOutcome, apply_decision
 from shorteditor.core.statuses import ClipStatus
@@ -47,7 +48,10 @@ def test_format_card_escapes_all_user_text_and_includes_safe_link() -> None:
     assert "&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt;" in caption
     assert "A &amp; B" in caption
     assert "&quot;Game&quot;" in caption
-    assert '<a href="https://clips.twitch.tv/clip-1">Ссылка на клип</a>' in caption
+    assert (
+        '<a href="https://clips.twitch.tv/clip-1">https://clips.twitch.tv/clip-1</a>'
+        in caption
+    )
 
 
 def test_format_card_omits_unsafe_link_and_formats_duration_and_views() -> None:
@@ -62,7 +66,7 @@ def test_format_card_omits_unsafe_link_and_formats_duration_and_views() -> None:
     assert "Длительность: 60 сек" in caption
     assert "Просмотры: 1 234 567" in caption
     assert "javascript:" not in caption
-    assert "Ссылка на клип" not in caption
+    assert "Клип:" not in caption
 
 
 def test_format_card_accepts_only_http_and_https_links() -> None:
@@ -81,6 +85,16 @@ def test_format_card_accepts_only_http_and_https_links() -> None:
         assert "<a href=" not in format_card(_card(clip_url=url))
 
 
+def test_format_card_shows_warning_line() -> None:
+    caption = format_card(_card(warning="возможен 18+ контент, проверь превью"))
+
+    assert "⚠️ возможен 18+ контент, проверь превью" in caption
+
+
+def test_format_card_omits_warning_by_default() -> None:
+    assert "⚠️" not in format_card(_card())
+
+
 def test_build_keyboard_has_exact_callback_data() -> None:
     keyboard = build_keyboard("clip-1")
 
@@ -91,6 +105,22 @@ def test_build_keyboard_has_exact_callback_data() -> None:
         "✅ Одобрить",
         "❌ Отклонить",
     ]
+    assert len(keyboard.inline_keyboard) == 1
+
+
+def test_build_keyboard_adds_twitch_link_button() -> None:
+    keyboard = build_keyboard("clip-1", clip_url="https://clips.twitch.tv/clip-1")
+
+    link_row = keyboard.inline_keyboard[1]
+    assert [button.text for button in link_row] == ["🎬 Открыть на Twitch"]
+    assert link_row[0].url == "https://clips.twitch.tv/clip-1"
+    assert link_row[0].callback_data is None
+
+
+def test_build_keyboard_skips_unsafe_link() -> None:
+    keyboard = build_keyboard("clip-1", clip_url="javascript:alert(1)")
+
+    assert len(keyboard.inline_keyboard) == 1
 
 
 @pytest.mark.parametrize(
@@ -152,6 +182,7 @@ async def test_send_candidate_sends_card_then_marks_sent(tmp_path) -> None:
     assert [
         button.callback_data for button in keyboard.inline_keyboard[0]
     ] == ["clip:approve:clip-1", "clip:reject:clip-1"]
+    assert keyboard.inline_keyboard[1][0].url == "https://clips.twitch.tv/clip-1"
     assert await repository.get_status("clip-1") == ClipStatus.SENT_TO_ADMIN
     async with aiosqlite.connect(database_path) as db:
         cursor = await db.execute(
@@ -199,6 +230,64 @@ async def test_send_error_leaves_status_new(tmp_path) -> None:
     assert await repository.get_status("clip-1") == ClipStatus.NEW
 
 
+class FakeMultiAdminBot:
+    """Sends successfully only to admins listed in `reachable`."""
+
+    def __init__(self, reachable: set[int], *, next_message_id: int = 900) -> None:
+        self.reachable = reachable
+        self.next_message_id = next_message_id
+        self.calls: list[int] = []
+
+    async def send_photo(self, **kwargs: object) -> SimpleNamespace:
+        chat_id = int(kwargs["chat_id"])  # type: ignore[arg-type]
+        self.calls.append(chat_id)
+        if chat_id not in self.reachable:
+            raise RuntimeError("Telegram server says - Bad Request: chat not found")
+        self.next_message_id += 1
+        return SimpleNamespace(message_id=self.next_message_id)
+
+
+@pytest.mark.asyncio
+async def test_send_candidate_to_admins_records_chat_that_received_the_card(
+    tmp_path,
+) -> None:
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    await repository.create_clip("clip-1")
+    # Первый админ недоступен — ссылка на карточку должна указывать на второго.
+    bot = FakeMultiAdminBot(reachable={222}, next_message_id=900)
+
+    await send_candidate_to_admins(bot, [111, 222], _card(), repository)  # type: ignore[arg-type]
+
+    async with aiosqlite.connect(database_path) as db:
+        cursor = await db.execute(
+            "SELECT card_chat_id, card_message_id FROM clips WHERE clip_id = 'clip-1'"
+        )
+        assert await cursor.fetchone() == (222, 901)
+    assert bot.calls == [111, 222]
+
+
+@pytest.mark.asyncio
+async def test_send_candidate_to_admins_logs_each_unreachable_admin(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("WARNING")
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    await repository.create_clip("clip-1")
+    bot = FakeMultiAdminBot(reachable={222})
+
+    await send_candidate_to_admins(bot, [111, 333, 222], _card(), repository)  # type: ignore[arg-type]
+
+    failed = [
+        record for record in caplog.records if record.event == "candidate_card_delivery_failed"
+    ]
+    assert [record.chat_id for record in failed] == [111, 333]
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_TO_ADMIN
+
+
 @pytest.mark.asyncio
 async def test_moderation_decisions_are_idempotent_and_never_start_download(
     tmp_path,
@@ -242,3 +331,82 @@ async def test_moderation_decisions_are_idempotent_and_never_start_download(
             (ClipStatus.DOWNLOADING.value,),
         )
         assert await cursor.fetchall() == []
+
+
+def test_review_keyboard_offers_publish_revise_reject() -> None:
+    from shorteditor.bot.cards import build_review_keyboard
+
+    markup = build_review_keyboard("clip-1")
+
+    datas = [button.callback_data for row in markup.inline_keyboard for button in row]
+    assert datas == [
+        "review:publish:clip-1",
+        "review:revise:clip-1",
+        "review:reject:clip-1",
+    ]
+
+
+def test_review_callback_roundtrip_and_garbage() -> None:
+    from shorteditor.bot.cards import ReviewAction, parse_review_callback
+
+    assert parse_review_callback("review:apply:clip-1") == (
+        ReviewAction.APPLY,
+        "clip-1",
+    )
+    assert parse_review_callback("review:karaoke:abc") == (
+        ReviewAction.TOGGLE_KARAOKE,
+        "abc",
+    )
+    assert parse_review_callback("clip:approve:x") is None
+    assert parse_review_callback("review:nope:x") is None
+    assert parse_review_callback("review:publish:") is None
+    assert parse_review_callback("review:publish:a:b") is None
+
+
+def test_review_callback_rejects_clip_id_too_long_for_telegram() -> None:
+    from shorteditor.bot.cards import build_review_keyboard
+
+    with pytest.raises(ValueError, match="too long"):
+        build_review_keyboard("x" * 60)
+
+
+def test_revision_keyboard_reflects_current_state() -> None:
+    from shorteditor.bot.cards import build_revision_keyboard
+
+    markup = build_revision_keyboard(
+        "clip-1", mode="lines", has_hook=True, has_text_override=True
+    )
+
+    labels = [button.text for row in markup.inline_keyboard for button in row]
+    assert any("Karaoke: выкл" in label for label in labels)
+    assert any("изменён" in label for label in labels)
+    assert any("Заменить хук" in label for label in labels)
+    assert any("Перерендерить" in label for label in labels)
+
+    plain = build_revision_keyboard(
+        "clip-1", mode="karaoke", has_hook=False, has_text_override=False
+    )
+    plain_labels = [button.text for row in plain.inline_keyboard for button in row]
+    assert any("Karaoke: вкл" in label for label in plain_labels)
+    assert any("Изменить текст" in label for label in plain_labels)
+    assert any("Задать хук" in label for label in plain_labels)
+
+
+def test_format_review_caption_escapes_html_and_reports_metadata() -> None:
+    from shorteditor.bot.cards import format_review_caption
+
+    caption = format_review_caption(
+        title="<b>клип</b>",
+        channel_name="streamer",
+        version=2,
+        mode="karaoke",
+        hook_text="ХУК",
+        size_bytes=2 * 1024 * 1024,
+        comment="ок",
+    )
+
+    assert "&lt;b&gt;клип&lt;/b&gt;" in caption
+    assert "Версия: 2" in caption
+    assert "ХУК" in caption
+    assert "2.0 МБ" in caption
+    assert "Комментарий: ок" in caption

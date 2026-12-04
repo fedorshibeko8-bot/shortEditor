@@ -35,11 +35,12 @@ async def test_idempotent_migration_creates_tables_and_ttl_index(tmp_path: Path)
         "events",
         "schema_migrations",
         "background_job_locks",
+        "render_options",
     } <= tables
     assert "sent_to_admin_at" in clip_columns
     assert {"card_chat_id", "card_message_id", "card_caption"} <= clip_columns
     assert "idx_clips_status_sent_at" in indexes
-    assert migrations == [1, 2, 3]
+    assert migrations == [1, 2, 3, 4, 5]
 
 
 @pytest.mark.asyncio
@@ -113,6 +114,25 @@ async def test_existing_clip_ids_chunks_input_and_handles_empty_iterable(
     all_ids = (f"candidate-{index}" for index in range(1001))
     assert await repository.existing_clip_ids(all_ids) == {"candidate-5", "candidate-1000"}
     assert await repository.existing_clip_ids(iter(())) == set()
+
+
+@pytest.mark.asyncio
+async def test_existing_clip_ids_skip_new_keeps_undelivered_clips_retryable(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "shorteditor.db"
+    await initialize_database(db_path)
+    repository = ClipRepository(db_path)
+    await repository.create_clip("undelivered")
+    await repository.create_clip("delivered")
+    await repository.mark_sent_to_admin(
+        "delivered", chat_id=1, message_id=2, caption="card"
+    )
+
+    ids = ["undelivered", "delivered"]
+    assert await repository.existing_clip_ids(ids) == {"undelivered", "delivered"}
+    # Клип, чья карточка никому не дошла, обязан попасть в следующий опрос.
+    assert await repository.existing_clip_ids(ids, skip_new=True) == {"delivered"}
 
 
 @pytest.mark.asyncio
@@ -353,3 +373,156 @@ async def test_claim_poll_persists_expired_release_even_without_matching_clip(
             "SELECT worker_claim, claimed_at FROM clips WHERE clip_id = 'clip-1'"
         )
         assert await cursor.fetchone() == (None, None)
+
+
+async def _clip_under_review(tmp_path: Path, clip_id: str = "clip-1") -> ClipRepository:
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    await repository.create_clip(clip_id)
+    for target in (
+        ClipStatus.SENT_TO_ADMIN,
+        ClipStatus.APPROVED,
+        ClipStatus.DOWNLOADING,
+        ClipStatus.TRANSCRIBING,
+        ClipStatus.RENDERING,
+    ):
+        await repository.transition(clip_id, target)
+    record = await repository.begin_render(clip_id)
+    await repository.complete_render(
+        clip_id,
+        record.version,
+        file_path="/tmp/render.mp4",
+        width=1080,
+        height=1920,
+        fps="30",
+        duration_sec=10.0,
+        size_bytes=1000,
+        crf=20,
+        subtitles_mode="karaoke",
+        hook_text=None,
+    )
+    await repository.mark_render_delivered(clip_id, record.version)
+    await repository.transition(clip_id, ClipStatus.SENT_FOR_REVIEW)
+    return repository
+
+
+@pytest.mark.asyncio
+async def test_render_options_roundtrip_and_clear(tmp_path: Path) -> None:
+    from shorteditor.storage.repository import RenderOptions
+
+    repository = await _clip_under_review(tmp_path)
+    assert await repository.load_render_options("clip-1") is None
+
+    await repository.save_render_options(
+        "clip-1",
+        RenderOptions(text_override="новый текст", subtitles_mode="lines", hook_text="ХУК"),
+    )
+    loaded = await repository.load_render_options("clip-1")
+    assert loaded == RenderOptions(
+        text_override="новый текст", subtitles_mode="lines", hook_text="ХУК"
+    )
+
+    await repository.save_render_options(
+        "clip-1", RenderOptions(text_override="новый текст")
+    )
+    assert (await repository.load_render_options("clip-1")).hook_text is None
+
+    assert await repository.clear_render_options("clip-1") is True
+    assert await repository.load_render_options("clip-1") is None
+
+
+@pytest.mark.asyncio
+async def test_begin_render_increments_version_and_complete_records_metadata(
+    tmp_path: Path,
+) -> None:
+    repository = await _clip_under_review(tmp_path)
+
+    second = await repository.begin_render("clip-1")
+    await repository.complete_render(
+        "clip-1",
+        second.version,
+        file_path="/tmp/v2.mp4",
+        width=1080,
+        height=1920,
+        fps="60",
+        duration_sec=12.5,
+        size_bytes=2048,
+        crf=24,
+        subtitles_mode="lines",
+        hook_text="ХУК",
+    )
+
+    assert second.version == 2
+    records = await repository.list_renders("clip-1")
+    assert [record.version for record in records] == [1, 2]
+    latest = records[-1]
+    assert latest.file_path == "/tmp/v2.mp4"
+    assert latest.fps == "60"
+    assert latest.size_bytes == 2048
+    assert latest.crf == 24
+    assert latest.hook_text == "ХУК"
+    assert latest.duration_sec == 12.5
+
+
+@pytest.mark.asyncio
+async def test_finish_review_accepts_only_sent_for_review(tmp_path: Path) -> None:
+    repository = await _clip_under_review(tmp_path)
+
+    assert await repository.finish_review("clip-1", ClipStatus.PUBLISHED) is True
+    assert await repository.get_status("clip-1") == ClipStatus.PUBLISHED
+    # a second, different decision on a closed clip changes nothing
+    assert await repository.finish_review("clip-1", ClipStatus.REJECTED) is False
+    assert await repository.get_status("clip-1") == ClipStatus.PUBLISHED
+    assert await repository.finish_review("missing", ClipStatus.PUBLISHED) is False
+
+
+@pytest.mark.asyncio
+async def test_finish_review_rejects_unsupported_target(tmp_path: Path) -> None:
+    repository = await _clip_under_review(tmp_path)
+
+    with pytest.raises(ValueError, match="unsupported review target"):
+        await repository.finish_review("clip-1", ClipStatus.APPROVED)
+
+
+@pytest.mark.asyncio
+async def test_request_revision_moves_to_rendering_and_marks_version(
+    tmp_path: Path,
+) -> None:
+    from shorteditor.core.statuses import RenderStatus
+    from shorteditor.storage.repository import RenderOptions
+
+    repository = await _clip_under_review(tmp_path)
+
+    changed = await repository.request_revision(
+        "clip-1",
+        options=RenderOptions(subtitles_mode="lines"),
+        comment="поправь",
+    )
+
+    assert changed is True
+    assert await repository.get_status("clip-1") == ClipStatus.RENDERING
+    latest = await repository.latest_render("clip-1")
+    assert latest is not None
+    assert latest.status is RenderStatus.REVISION
+    assert latest.comment == "поправь"
+    # only `revision -> rendering` is queued: the worker never owns `revision`
+    async with aiosqlite.connect(repository.database_path) as db:
+        cursor = await db.execute(
+            "SELECT status FROM events WHERE clip_id = ? AND event_type = 'status_transition'",
+            ("clip-1",),
+        )
+        statuses = [row[0] for row in await cursor.fetchall()]
+    assert statuses[-2:] == [ClipStatus.REVISION.value, ClipStatus.RENDERING.value]
+
+
+@pytest.mark.asyncio
+async def test_request_revision_refuses_when_not_under_review(tmp_path: Path) -> None:
+    from shorteditor.storage.repository import RenderOptions
+
+    repository = await _clip_under_review(tmp_path)
+    await repository.finish_review("clip-1", ClipStatus.PUBLISHED)
+
+    assert (
+        await repository.request_revision("clip-1", options=RenderOptions()) is False
+    )

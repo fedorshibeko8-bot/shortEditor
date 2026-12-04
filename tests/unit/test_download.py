@@ -11,6 +11,7 @@ import pytest
 from shorteditor.core.config import DownloadConfig
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.core.worker import Worker
+from shorteditor.pipeline import download as download_module
 from shorteditor.pipeline.download import (
     CommandResult,
     DownloadError,
@@ -311,6 +312,22 @@ async def test_run_command_kills_process_on_timeout() -> None:
 async def test_run_command_reports_missing_binary() -> None:
     with pytest.raises(DownloadError, match="cannot run"):
         await run_command(["shorteditor-no-such-binary"], timeout=5)
+
+
+def test_resolve_executable_falls_back_to_venv_scripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scripts = tmp_path / "Scripts"
+    scripts.mkdir()
+    fake_python = scripts / "python.exe"
+    fake_python.touch()
+    fake_binary = scripts / "yt-dlp.exe"
+    fake_binary.touch()
+
+    monkeypatch.setattr(download_module.shutil, "which", lambda _: None)
+    monkeypatch.setattr(download_module.sys, "executable", str(fake_python))
+
+    assert download_module._resolve_executable("yt-dlp") == str(fake_binary)
 
 
 @pytest.mark.asyncio

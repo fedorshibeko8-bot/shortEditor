@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from shorteditor.core.config import TranscribeConfig
 from shorteditor.core.statuses import ClipStatus
@@ -16,11 +17,22 @@ from shorteditor.pipeline.audio import AudioError, audio_path
 from shorteditor.pipeline.download import SOURCE_FILENAME
 from shorteditor.storage.repository import ClipRepository
 
+if TYPE_CHECKING:
+    import numpy as np
+
 FALLBACK_MIN_WORDS = 5
 FALLBACK_MAX_AVG_LOGPROB = -1.0
 FALLBACK_MAX_NO_SPEECH = 0.6
 FALLBACK_MAX_BAD_SEGMENT_RATIO = 0.3
 FALLBACK_MIN_SPEECH_RATIO = 0.3
+WHISPER_SAMPLE_RATE = 16000
+# Субтитры, начинающиеся позже этого момента при живой речи в начале ролика,
+# означают, что ASR потерял первый сегмент (наблюдалось на medium).
+LEADING_GAP_SECONDS = 2.0
+# Ниже этого уровня (dBFS) начало ролика считаем тишиной, а не потерянной речью.
+LEADING_ENERGY_DB = -30.0
+# Допуск на краях: слова должны начинаться у начала и доходить до конца ролика.
+COVERAGE_EDGE_SECONDS = 1.5
 
 
 class TranscriptionError(RuntimeError):
@@ -113,10 +125,14 @@ class FasterWhisperProvider:
         word_timestamps: bool,
     ) -> Transcription:
         segments, _info = self._model(model).transcribe(  # type: ignore[attr-defined]
-            str(audio),
+            load_wav_samples(audio),
             language=language,
             initial_prompt=initial_prompt or None,
             word_timestamps=word_timestamps,
+            # Без этого medium иногда «съедает» первые 8–10 секунд речи:
+            # модель опирается на собственный предыдущий (иногда пустой)
+            # текст и пропускает начало. Для коротких клипов контекст не нужен.
+            condition_on_previous_text=False,
         )
         words: list[Word] = []
         quality: list[SegmentQuality] = []
@@ -143,6 +159,37 @@ def _optional_float(value: object) -> float | None:
         return None
 
 
+def load_wav_samples(audio: Path) -> np.ndarray:
+    """Decode the extracted WAV into float32 samples whisper can consume.
+
+    faster-whisper would normally decode the file itself through PyAV, but
+    PyAV 19 dropped the `metadata_errors` argument that every faster-whisper
+    release up to 1.2.x still passes, so any path input raises TypeError.
+    Handing over samples keeps the working audio decode path.
+    """
+    import numpy as np
+
+    try:
+        with wave.open(str(audio), "rb") as stream:
+            rate = stream.getframerate()
+            channels = stream.getnchannels()
+            width = stream.getsampwidth()
+            frames = stream.readframes(stream.getnframes())
+    except (OSError, EOFError, wave.Error) as exc:
+        raise TranscriptionError(f"cannot read WAV {audio}: {exc}") from exc
+    if rate != WHISPER_SAMPLE_RATE:
+        raise TranscriptionError(
+            f"WAV {audio} is {rate} Hz, whisper needs {WHISPER_SAMPLE_RATE} Hz"
+        )
+    if channels != 1 or width != 2:
+        raise TranscriptionError(
+            f"WAV {audio} is {channels}ch/{width * 8}bit, expected 1ch/16bit"
+        )
+    if not frames:
+        raise TranscriptionError(f"WAV {audio} has no samples")
+    return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def wav_duration(audio: Path) -> float:
     try:
         with wave.open(str(audio), "rb") as stream:
@@ -157,6 +204,54 @@ def wav_duration(audio: Path) -> float:
 
 def speech_duration(words: tuple[Word, ...] | list[Word]) -> float:
     return sum(max(0.0, word.end - word.start) for word in words)
+
+
+def leading_energy_db(audio: Path, until: float) -> float | None:
+    """RMS level (dBFS) of the audio before `until`; `None` when unreadable.
+
+    Used to tell a genuinely silent intro from a lost first ASR segment: the
+    former is fine, the latter must trigger a second decoding attempt.
+    """
+    if until <= 0:
+        return None
+    try:
+        with wave.open(str(audio), "rb") as stream:
+            rate = stream.getframerate()
+            width = stream.getsampwidth()
+            raw = stream.readframes(int(until * rate))
+    except (OSError, EOFError, wave.Error):
+        return None
+    if not raw or width != 2:
+        return None
+
+    import numpy as np
+
+    data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if data.size == 0:
+        return None
+    rms = float(np.sqrt(np.mean(np.square(data))))
+    return 20.0 * math.log10(rms) if rms > 0 else -120.0
+
+
+def starts_late(audio: Path, words: tuple[Word, ...] | list[Word]) -> bool:
+    """True when speech seems to exist before the first recognised word."""
+    if not words:
+        return False
+    first_start = words[0].start
+    if first_start < LEADING_GAP_SECONDS:
+        return False
+    level = leading_energy_db(audio, first_start)
+    return level is not None and level > LEADING_ENERGY_DB
+
+
+def covers_audio(words: tuple[Word, ...] | list[Word], duration: float) -> bool:
+    """True when words span the clip from the start to the very end."""
+    if not words or duration <= 0:
+        return False
+    return (
+        words[0].start <= COVERAGE_EDGE_SECONDS
+        and words[-1].end >= duration - COVERAGE_EDGE_SECONDS
+    )
 
 
 def fallback_reasons(
@@ -263,7 +358,8 @@ class Transcriber:
         duration = wav_duration(audio)
         transcription = await self._run(audio, self.config.model)
         reasons = fallback_reasons(transcription, duration)
-        if not reasons:
+        late_start = starts_late(audio, transcription.words)
+        if not reasons and not late_start:
             words = apply_glossary(list(transcription.words), self.config.glossary)
             self._log_success(audio, self.config.model, words, started)
             return words
@@ -277,23 +373,63 @@ class Transcriber:
                 "path": str(audio),
                 "from_model": self.config.model,
                 "to_model": fallback_model,
-                "reasons": reasons,
+                "reasons": [*reasons, *(["late_start"] if late_start else [])],
             },
         )
         if fallback_model == self.config.model:
-            raise TranscriptionError(
-                f"transcription quality too low and fallback model is the same: {', '.join(reasons)}"
-            )
+            if reasons:
+                raise TranscriptionError(
+                    f"transcription quality too low and fallback model is the same: "
+                    f"{', '.join(reasons)}"
+                )
+            # Потерянное начало — повод перепроверить, но не повод терять клип.
+            words = apply_glossary(list(transcription.words), self.config.glossary)
+            self._log_late_start(audio, self.config.model, words)
+            self._log_success(audio, self.config.model, words, started)
+            return words
 
         transcription = await self._run(audio, fallback_model)
         reasons = fallback_reasons(transcription, duration)
         if reasons:
-            raise TranscriptionError(
-                f"transcription quality too low after fallback: {', '.join(reasons)}"
-            )
+            # `no_speech_prob` врёт на клипах с громким игровым звуком: whisper
+            # помечает живую речь как тишину. Если транскрипт реально покрывает
+            # ролик от начала до конца, такую претензию игнорируем, иначе
+            # хороший результат выбрасывается и клип уходит в `failed`.
+            if set(reasons) == {"high_no_speech_prob"} and covers_audio(
+                transcription.words, duration
+            ):
+                self._logger.warning(
+                    "transcribe_no_speech_ignored",
+                    extra={
+                        "event": "transcribe_no_speech_ignored",
+                        "stage": "transcribing",
+                        "path": str(audio),
+                        "model": fallback_model,
+                        "words": len(transcription.words),
+                    },
+                )
+            else:
+                raise TranscriptionError(
+                    f"transcription quality too low after fallback: {', '.join(reasons)}"
+                )
         words = apply_glossary(list(transcription.words), self.config.glossary)
+        if starts_late(audio, transcription.words):
+            self._log_late_start(audio, fallback_model, words)
         self._log_success(audio, fallback_model, words, started)
         return words
+
+    def _log_late_start(self, audio: Path, model: str, words: list[Word]) -> None:
+        """Warn when both models left the beginning of the clip untranscribed."""
+        self._logger.warning(
+            "transcribe_late_start",
+            extra={
+                "event": "transcribe_late_start",
+                "stage": "transcribing",
+                "path": str(audio),
+                "model": model,
+                "first_word_start": words[0].start if words else None,
+            },
+        )
 
     async def _run(self, audio: Path, model: str) -> Transcription:
         try:

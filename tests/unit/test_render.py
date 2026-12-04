@@ -7,22 +7,29 @@ import pytest
 
 from shorteditor.core.config import RenderConfig, SubtitlesConfig
 from shorteditor.core.statuses import ClipStatus
+from shorteditor.pipeline.download import SOURCE_FILENAME
 from shorteditor.pipeline.render import (
     ASS_FILENAME,
     RENDER_FILENAME,
     FfmpegRenderer,
     RenderError,
     RenderStep,
+    SourceInfo,
     build_filter_graph,
     build_render_command,
     build_shrink_command,
+    contained_bounds,
+    fonts_dir_argument,
     parse_frame_rate,
+    parse_probe_output,
     render_directory,
     resolve_fps,
+    subtitle_center_y,
 )
+from shorteditor.pipeline.text import TextOverrideError
 from shorteditor.pipeline.transcribe import TranscriptionError, Word, words_to_json
 from shorteditor.storage.database import initialize_database
-from shorteditor.storage.repository import ClipRepository
+from shorteditor.storage.repository import ClipRepository, RenderOptions
 
 
 def config(**overrides: object) -> RenderConfig:
@@ -61,19 +68,23 @@ class FakeRenderer:
         self,
         *,
         fps: float = 30.0,
+        width: int = 1920,
+        height: int = 1080,
         size: int = 4096,
         shrink_size: int = 1024,
         fail: Exception | None = None,
     ) -> None:
         self.fps = fps
+        self.width = width
+        self.height = height
         self.size = size
         self.shrink_size = shrink_size
         self.fail = fail
         self.rendered: list[int | None] = []
         self.crfs: list[int] = []
 
-    async def probe_fps(self, source: Path) -> float:
-        return self.fps
+    async def probe(self, source: Path) -> SourceInfo:
+        return SourceInfo(fps=self.fps, width=self.width, height=self.height)
 
     async def render(self, source: Path, output: Path, *, fps: int | None) -> Path:
         self.rendered.append(fps)
@@ -124,6 +135,7 @@ def make_step(
     tmp_path: Path,
     *,
     render_config: RenderConfig | None = None,
+    notifier: object | None = None,
 ) -> RenderStep:
     return RenderStep(
         repository,
@@ -131,7 +143,20 @@ def make_step(
         render_config or config(directory=str(tmp_path / "rendered")),
         SubtitlesConfig(),
         downloads_directory=tmp_path / "downloads",
+        review_notifier=notifier,  # type: ignore[arg-type]
     )
+
+
+class FakeNotifier:
+    def __init__(self, *, fail_first: bool = False) -> None:
+        self.calls: list[tuple[str, Path, int]] = []
+        self.fail_first = fail_first
+
+    async def send_for_review(self, clip_id: str, video: Path, *, version: int) -> None:
+        if self.fail_first and not self.calls:
+            self.calls.append((clip_id, video, version))
+            raise RuntimeError("telegram is down")
+        self.calls.append((clip_id, video, version))
 
 
 @pytest.mark.parametrize(
@@ -154,6 +179,62 @@ def test_resolve_fps(
     expected: int | None,
 ) -> None:
     assert resolve_fps(source_fps, config(**overrides)) == expected
+
+
+def test_contained_bounds_centers_source_by_aspect() -> None:
+    # 16:9 in a 1080x1920 frame: full width, 608 px tall, centred.
+    assert contained_bounds(1080, 1920, 2560, 1440) == (656, 1264)
+    # 4:5 source is still wider than the frame, so it fits by width.
+    assert contained_bounds(1080, 1920, 1080, 1350) == (285, 1635)
+    # vertical source fills the frame completely.
+    assert contained_bounds(1080, 1920, 1080, 1920) == (0, 1920)
+    # unknown geometry must not crash the render.
+    assert contained_bounds(1080, 1920, 0, 0) == (0, 1920)
+
+
+def test_subtitle_center_y_hangs_block_right_under_wide_source() -> None:
+    subs = SubtitlesConfig()
+    render_config = config()
+
+    center = subtitle_center_y(subs, render_config, SourceInfo(30.0, 2560, 1440))
+
+    # video ends at y=1264; the block starts gap_px below it, not in the middle
+    half = round(subs.font_size * 1.2 * subs.max_lines / 2)
+    assert center == 1264 + subs.gap_px + half
+    assert center - half == 1264 + subs.gap_px
+
+
+def test_subtitle_center_y_keeps_block_above_bottom_edge() -> None:
+    subs = SubtitlesConfig()
+    center = subtitle_center_y(subs, config(), SourceInfo(30.0, 1080, 1350))
+
+    # 4:5 source leaves only 285 px: the block is clamped, not pushed off-frame
+    assert center is not None
+    half = round(subs.font_size * 1.2 * subs.max_lines / 2)
+    assert center + half <= 1920 - subs.bottom_margin_px
+
+
+def test_subtitle_center_y_falls_back_for_vertical_source() -> None:
+    assert subtitle_center_y(SubtitlesConfig(), config(), SourceInfo(30.0, 1080, 1920)) is None
+    assert (
+        subtitle_center_y(
+            SubtitlesConfig(placement="percent"), config(), SourceInfo(30.0, 2560, 1440)
+        )
+        is None
+    )
+
+
+def test_parse_probe_output_reads_size_and_rate() -> None:
+    payload = '{"streams": [{"width": 2560, "height": 1440, "r_frame_rate": "60/1"}]}'
+    info = parse_probe_output(payload)
+
+    assert (info.width, info.height) == (2560, 1440)
+    assert info.fps == pytest.approx(60.0)
+
+    with pytest.raises(RenderError, match="cannot parse"):
+        parse_probe_output("not json")
+    with pytest.raises(RenderError, match="no frame size"):
+        parse_probe_output('{"streams": [{"r_frame_rate": "30/1"}]}')
 
 
 def test_filter_graph_blurs_background_and_keeps_source_contain() -> None:
@@ -186,6 +267,26 @@ def test_filter_graph_supports_boxblur_pad_and_fps() -> None:
         fps=None,
     )
     assert "boxblur=12:1" in box
+
+
+def test_filter_graph_passes_project_fonts_directory() -> None:
+    graph = build_filter_graph(config(), fps=None, fonts_dir="../fonts")
+
+    assert "[base]ass=subtitles.ass:fontsdir=../fonts[vout]" in graph
+
+
+def test_fonts_dir_argument_is_relative_to_version_directory(tmp_path: Path) -> None:
+    fonts = tmp_path / "assets" / "fonts"
+    fonts.mkdir(parents=True)
+    workdir = tmp_path / "rendered" / "clip-1" / "v1"
+    workdir.mkdir(parents=True)
+
+    assert fonts_dir_argument(fonts, workdir) == "../../../assets/fonts"
+
+
+def test_fonts_dir_argument_skips_missing_directory(tmp_path: Path) -> None:
+    assert fonts_dir_argument(None, tmp_path) is None
+    assert fonts_dir_argument(tmp_path / "missing", tmp_path) is None
 
 
 def test_render_command_encodes_vertical_video(tmp_path: Path) -> None:
@@ -249,7 +350,7 @@ async def test_step_renders_and_moves_to_review(tmp_path: Path) -> None:
     await make_step(repository, renderer, tmp_path)("clip-1")
 
     assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
-    workdir = tmp_path / "rendered" / "clip-1"
+    workdir = tmp_path / "rendered" / "clip-1" / "v1"
     assert (workdir / RENDER_FILENAME).is_file()
     ass = (workdir / ASS_FILENAME).read_text(encoding="utf-8")
     assert "Dialogue:" in ass
@@ -315,7 +416,9 @@ async def test_step_shrinks_oversized_render_until_it_fits(tmp_path: Path) -> No
     )("clip-1")
 
     assert renderer.crfs == [24]
-    assert (tmp_path / "rendered" / "clip-1" / RENDER_FILENAME).stat().st_size == 512 * 1024
+    assert (
+        tmp_path / "rendered" / "clip-1" / "v1" / RENDER_FILENAME
+    ).stat().st_size == 512 * 1024
     assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
 
 
@@ -385,7 +488,9 @@ async def test_ffmpeg_renderer_produces_vertical_video(tmp_path: Path) -> None:
     await renderer.render(source, output, fps=30)
 
     assert output.is_file() and output.stat().st_size > 0
-    assert await renderer.probe_fps(output) == pytest.approx(30.0, abs=0.1)
+    info = await renderer.probe(output)
+    assert info.fps == pytest.approx(30.0, abs=0.1)
+    assert (info.width, info.height) == (1080, 1920)
     probe = await run_command(
         [
             FFPROBE,
@@ -412,3 +517,136 @@ def build_ass_for_test() -> str:
         [SubtitleLine(words=(Word(0.0, 0.5, "тест"),), text="тест")],
         SubtitlesConfig(),
     )
+
+
+@pytest.mark.asyncio
+async def test_step_notifies_reviewer_with_version_and_file(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    notifier = FakeNotifier()
+
+    await make_step(repository, FakeRenderer(), tmp_path, notifier=notifier)("clip-1")
+
+    assert len(notifier.calls) == 1
+    clip_id, video, version = notifier.calls[0]
+    assert clip_id == "clip-1"
+    assert version == 1
+    assert video == tmp_path / "rendered" / "clip-1" / "v1" / RENDER_FILENAME
+    latest = await repository.latest_render("clip-1")
+    assert latest is not None and latest.status.value == "awaiting_review"
+
+
+@pytest.mark.asyncio
+async def test_revision_creates_a_second_version_and_keeps_the_first(
+    tmp_path: Path,
+) -> None:
+    repository = await prepare_clip(tmp_path)
+    await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+    await repository.request_revision(
+        "clip-1",
+        options=RenderOptions(subtitles_mode="lines"),
+        comment="переделать",
+    )
+
+    renderer = FakeRenderer()
+    await make_step(repository, renderer, tmp_path)("clip-1")
+
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
+    first = tmp_path / "rendered" / "clip-1" / "v1" / RENDER_FILENAME
+    second = tmp_path / "rendered" / "clip-1" / "v2" / RENDER_FILENAME
+    assert first.is_file() and second.is_file()
+    versions = [record.version for record in await repository.list_renders("clip-1")]
+    assert versions == [1, 2]
+    # karaoke off in v2: no \k tags, but v1 keeps them
+    assert "\\k" in (tmp_path / "rendered" / "clip-1" / "v1" / ASS_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert "\\k" not in (
+        tmp_path / "rendered" / "clip-1" / "v2" / ASS_FILENAME
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_revision_applies_hook_and_text_override(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+    await repository.request_revision(
+        "clip-1",
+        options=RenderOptions(
+            text_override="Привет мир это новый ролик клип",
+            hook_text="СМОТРИ",
+        ),
+    )
+
+    await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+
+    ass = (tmp_path / "rendered" / "clip-1" / "v2" / ASS_FILENAME).read_text(
+        encoding="utf-8"
+    )
+    assert "СМОТРИ" in ass
+    assert "новый" in ass
+    assert "тестовый" not in ass
+    record = await repository.latest_render("clip-1")
+    assert record is not None
+    assert record.hook_text == "СМОТРИ"
+
+
+@pytest.mark.asyncio
+async def test_failed_delivery_is_retried_without_rendering_again(
+    tmp_path: Path,
+) -> None:
+    repository = await prepare_clip(tmp_path)
+    notifier = FakeNotifier(fail_first=True)
+    renderer = FakeRenderer()
+
+    with pytest.raises(RuntimeError, match="telegram is down"):
+        await make_step(repository, renderer, tmp_path, notifier=notifier)("clip-1")
+
+    assert await repository.get_status("clip-1") == ClipStatus.RENDERING
+    await make_step(repository, renderer, tmp_path, notifier=notifier)("clip-1")
+
+    assert len(renderer.rendered) == 1
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
+    assert len(notifier.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_text_override_with_wrong_word_count_fails_the_step(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+    await repository.request_revision("clip-1", options=RenderOptions())
+    await repository.save_render_options(
+        "clip-1", RenderOptions(text_override="Слишком коротко")
+    )
+
+    with pytest.raises(TextOverrideError, match="слов"):
+        await make_step(repository, FakeRenderer(), tmp_path)("clip-1")
+
+
+@pytest.mark.asyncio
+async def test_renderer_passes_absolute_paths_when_running_from_version_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """ffmpeg runs with cwd = version dir, so relative input would break."""
+    from shorteditor.pipeline import render as render_module
+
+    captured: dict[str, object] = {}
+
+    async def fake_run_command(command, timeout, cwd=None):  # type: ignore[no-untyped-def]
+        captured["command"] = list(command)
+        captured["cwd"] = cwd
+        Path(command[-1]).write_bytes(b"x")
+        return render_module.CommandResult(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(render_module, "run_command", fake_run_command)
+    renderer = FfmpegRenderer(config())
+    source = Path("data") / "downloads" / "clip-1" / SOURCE_FILENAME
+    output = tmp_path / "rendered" / "clip-1" / "v1" / RENDER_FILENAME
+
+    await renderer.render(source, output, fps=30)
+
+    command = captured["command"]
+    assert isinstance(command, list)
+    input_argument = Path(command[command.index("-i") + 1])
+    assert input_argument.is_absolute()
+    assert Path(command[-1]).is_absolute()
+    assert captured["cwd"] == output.parent.resolve()

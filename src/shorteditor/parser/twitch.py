@@ -71,6 +71,10 @@ class TwitchClip:
     duration: float
     thumbnail_url: str
     language: str
+    # HTML-источник знает имя категории и логины, но не числовые ID Helix.
+    game_name: str = ""
+    broadcaster_login: str = ""
+    creator_login: str = ""
 
 
 @dataclass(frozen=True, slots=True)
