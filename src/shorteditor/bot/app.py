@@ -172,6 +172,7 @@ class BotApplication:
             repository,
             config.subtitles,
             skip_ids=reachability,
+            video_limit_mb=config.render.max_size_mb,
         )
         cleaner = ClipCleaner(
             (config.download.directory, config.audio.directory, config.render.directory)
