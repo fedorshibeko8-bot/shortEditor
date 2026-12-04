@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -18,6 +19,8 @@ from shorteditor.storage.repository import ClipRepository, RenderOptions, Render
 
 RENDER_FILENAME = "render.mp4"
 ASS_FILENAME = "subtitles.ass"
+META_FILENAME = "meta.json"
+META_SCHEMA_VERSION = 1
 MAX_FPS = 60
 SUPPORTED_SUBTITLE_MODES = frozenset({"karaoke", "lines"})
 # Ниже этого зазора под исходником субтитры не помещаются без наезда на видео,
@@ -37,6 +40,17 @@ class SourceInfo:
     fps: float
     width: int = 0
     height: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class FitOutcome:
+    """How the finished file was squeezed under the Telegram size limit."""
+
+    path: Path
+    crf: int
+    attempts: int
+    size_bytes: int
+    oversized: bool
 
 
 class VideoRenderer(Protocol):
@@ -67,6 +81,67 @@ def render_version_directory(config: RenderConfig, clip_id: str, version: int) -
     if version < 1:
         raise ValueError("version must be at least 1")
     return render_directory(config, clip_id) / f"v{version}"
+
+
+def utc_timestamp() -> str:
+    """Second-precision UTC timestamp in the `...Z` form used across the DB."""
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def write_render_meta(path: Path, payload: dict[str, object]) -> Path:
+    """Persist the render sidecar next to the video (`schema_version: 1`).
+
+    Size and the *final* `crf` only existed in logs, so a shrunken render could
+    not be told apart from an untouched one. The file mirrors the `render`
+    block of §3.8 ТЗ; publication adds `clip`/`channel`/`published_at` later.
+    """
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def build_render_meta(
+    *,
+    clip_id: str,
+    clip_url: str | None,
+    version: int,
+    file: str,
+    fps: str,
+    duration_sec: float | None,
+    subtitles_mode: str,
+    hook_text: str | None,
+    fit: FitOutcome,
+    config: RenderConfig,
+) -> dict[str, object]:
+    """Render sidecar payload: the `render` block of the §3.8 schema."""
+    return {
+        "schema_version": META_SCHEMA_VERSION,
+        "clip_id": clip_id,
+        "clip_url": clip_url,
+        "render": {
+            "version": version,
+            "file": file,
+            "width": config.width,
+            "height": config.height,
+            "fps": fps,
+            "duration_sec": duration_sec,
+            "video_codec": config.video_codec,
+            "audio_codec": config.audio_codec,
+            "size_bytes": fit.size_bytes,
+            "size_mb": round(fit.size_bytes / (1024 * 1024), 2),
+            "size_limit_mb": config.max_size_mb,
+            "crf": fit.crf,
+            "crf_requested": config.crf,
+            "crf_step": config.crf_step,
+            "shrink_attempts": fit.attempts,
+            "oversized": fit.oversized,
+            "subtitles_mode": subtitles_mode,
+            "hook_text": hook_text,
+        },
+        "created_at": utc_timestamp(),
+    }
 
 
 def effective_subtitles_config(
@@ -468,6 +543,7 @@ class RenderStep:
                 lines,
                 subtitles_config,
                 duration_sec=clip.duration_sec,
+                clip_url=clip.clip_url,
             )
         else:
             output = Path(record.file_path or "")
@@ -517,6 +593,7 @@ class RenderStep:
         subtitles_config: SubtitlesConfig,
         *,
         duration_sec: float | None,
+        clip_url: str | None,
     ) -> Path:
         workdir = render_version_directory(self.render_config, clip_id, version)
         workdir.mkdir(parents=True, exist_ok=True)
@@ -537,27 +614,45 @@ class RenderStep:
         output = workdir / RENDER_FILENAME
         try:
             await self.renderer.render(source, output, fps=fps)
-            output, crf = await self._fit_size(output)
+            fit = await self._fit_size(output)
+            output = fit.path
         except Exception:
             output.unlink(missing_ok=True)
             raise
 
-        if not output.is_file() or output.stat().st_size == 0:
+        if not output.is_file() or fit.size_bytes == 0:
             raise RenderError(f"ffmpeg produced no output for clip {clip_id}")
 
         hook = subtitles_config.hook
+        fps_value = str(fps if fps is not None else round(source_info.fps, 3))
+        hook_text = hook.text if hook.enabled and hook.text else None
         await self.repository.complete_render(
             clip_id,
             version,
             file_path=str(output),
             width=self.render_config.width,
             height=self.render_config.height,
-            fps=str(fps if fps is not None else round(source_info.fps, 3)),
+            fps=fps_value,
             duration_sec=duration_sec,
-            size_bytes=output.stat().st_size,
-            crf=crf,
+            size_bytes=fit.size_bytes,
+            crf=fit.crf,
             subtitles_mode=subtitles_config.mode,
-            hook_text=hook.text if hook.enabled and hook.text else None,
+            hook_text=hook_text,
+        )
+        write_render_meta(
+            workdir / META_FILENAME,
+            build_render_meta(
+                clip_id=clip_id,
+                clip_url=clip_url,
+                version=version,
+                file=output.name,
+                fps=fps_value,
+                duration_sec=duration_sec,
+                subtitles_mode=subtitles_config.mode,
+                hook_text=hook_text,
+                fit=fit,
+                config=self.render_config,
+            ),
         )
         self._logger.info(
             "subtitles_positioned",
@@ -571,36 +666,61 @@ class RenderStep:
                 "source_height": source_info.height,
             },
         )
+        self._logger.info(
+            "render_meta_written",
+            extra={
+                "event": "render_meta_written",
+                "clip_id": clip_id,
+                "stage": "rendering",
+                "version": version,
+                "size_mb": round(fit.size_bytes / (1024 * 1024), 2),
+                "crf": fit.crf,
+                "shrink_attempts": fit.attempts,
+                "oversized": fit.oversized,
+            },
+        )
         return output
 
-    async def _fit_size(self, output: Path) -> tuple[Path, int]:
+    async def _fit_size(self, output: Path) -> FitOutcome:
+        """Re-encode up to `max_size_retries` times until the file fits the limit.
+
+        An oversized result is not an error: the render is still delivered, just
+        as a document instead of a video, so moderation #2 keeps working.
+        """
         limit = self.render_config.max_size_mb * 1024 * 1024
         crf = self.render_config.crf
+        attempts = 0
         for _ in range(self.render_config.max_size_retries):
             size = output.stat().st_size if output.is_file() else 0
             if size <= limit:
-                return output, crf
+                return FitOutcome(output, crf, attempts, size, oversized=False)
             crf += self.render_config.crf_step
             output = await self.renderer.shrink(output, crf=crf)
+            attempts += 1
             self._logger.info(
                 "render_resized",
                 extra={
                     "event": "render_resized",
                     "stage": "rendering",
                     "crf": crf,
+                    "attempt": attempts,
                     "size_mb": round(output.stat().st_size / (1024 * 1024), 2)
                     if output.is_file()
                     else 0,
                 },
             )
-        if output.is_file() and output.stat().st_size > limit:
+        size = output.stat().st_size if output.is_file() else 0
+        oversized = size > limit
+        if oversized:
             self._logger.warning(
                 "render_oversized",
                 extra={
                     "event": "render_oversized",
                     "stage": "rendering",
-                    "size_mb": round(output.stat().st_size / (1024 * 1024), 2),
+                    "size_mb": round(size / (1024 * 1024), 2),
                     "limit_mb": self.render_config.max_size_mb,
+                    "crf": crf,
+                    "attempts": attempts,
                 },
             )
-        return output, crf
+        return FitOutcome(output, crf, attempts, size, oversized)

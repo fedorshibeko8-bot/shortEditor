@@ -11,8 +11,11 @@ from shorteditor.bot.cards import build_review_keyboard, format_review_caption
 from shorteditor.core.config import SubtitlesConfig
 from shorteditor.storage.repository import ClipRepository
 
-# Bot API allows 50 MB for `sendVideo`; bigger files still go out as documents.
+# Жёсткий предел Bot API для `sendVideo`; выше — только документом.
 TELEGRAM_VIDEO_LIMIT_MB = 50
+# Рабочий порог из ТЗ: файл больше `render.max_size_mb` (45 МБ) уходит документом,
+# даже если Bot API ещё согласен отправить его как видео.
+DEFAULT_VIDEO_LIMIT_MB = 45
 
 log = logging.getLogger(__name__)
 
@@ -62,11 +65,15 @@ class TelegramReviewNotifier:
         subtitles_config: SubtitlesConfig,
         *,
         skip_ids: Container[int] = frozenset(),
+        video_limit_mb: int = DEFAULT_VIDEO_LIMIT_MB,
     ) -> None:
         self.bot = bot
         self.admin_ids = tuple(admin_ids)
         self.repository = repository
         self.subtitles_config = subtitles_config
+        # Порог берётся из `render.max_size_mb`, но не может превысить лимит
+        # Bot API: иначе `send_video` упадёт на файле, который не удалось ужать.
+        self.video_limit_mb = min(video_limit_mb, TELEGRAM_VIDEO_LIMIT_MB)
         # Админы без чата с ботом: каждая попытка отправки висит десятки секунд
         # и откладывает переход в `sent_for_review`, из-за чего кнопки на уже
         # доставленной карточке ещё не работают. Ссылка на живое множество —
@@ -104,9 +111,9 @@ class TelegramReviewNotifier:
             document = FSInputFile(path)
             caption_text = caption
             try:
-                if size_mb > TELEGRAM_VIDEO_LIMIT_MB:
+                if size_mb > self.video_limit_mb:
                     caption_text = (
-                        f"{caption}\n⚠️ Файл больше {TELEGRAM_VIDEO_LIMIT_MB} МБ — "
+                        f"{caption}\n⚠️ Файл больше {self.video_limit_mb} МБ — "
                         "отправлен документом."
                     )
                     message = await self.bot.send_document(

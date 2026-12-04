@@ -17,6 +17,8 @@ class FakeBot:
         self.unreachable = unreachable or set()
         self.messages: list[tuple[int, str]] = []
         self.videos: list[tuple[int, str]] = []
+        self.documents: list[tuple[int, str]] = []
+        self.captions: list[str] = []
 
     def _guard(self, chat_id: int) -> None:
         if chat_id in self.unreachable:
@@ -30,7 +32,16 @@ class FakeBot:
     async def send_video(self, chat_id: int, document: object, **kwargs: object) -> SimpleNamespace:
         self._guard(chat_id)
         self.videos.append((chat_id, str(getattr(document, "path", ""))))
+        self.captions.append(str(kwargs.get("caption") or ""))
         return SimpleNamespace(message_id=2)
+
+    async def send_document(
+        self, chat_id: int, document: object, **kwargs: object
+    ) -> SimpleNamespace:
+        self._guard(chat_id)
+        self.documents.append((chat_id, str(getattr(document, "path", ""))))
+        self.captions.append(str(kwargs.get("caption") or ""))
+        return SimpleNamespace(message_id=3)
 
 
 class FakeRepository:
@@ -92,6 +103,71 @@ async def test_review_notifier_raises_when_nobody_received_the_video(
 
     with pytest.raises(RuntimeError, match="chat not found"):
         await notifier.send_for_review("clip-1", video, version=1)
+
+
+def sized_file(tmp_path: Path, size_mb: float, name: str = "render.mp4") -> Path:
+    """Sparse file of an exact apparent size — no 46 MB actually written."""
+    path = tmp_path / name
+    with path.open("wb") as handle:
+        handle.truncate(int(size_mb * 1024 * 1024))
+    return path
+
+
+@pytest.mark.asyncio
+async def test_review_notifier_sends_oversized_file_as_document(tmp_path: Path) -> None:
+    """Файл больше 45 МБ уходит документом с предупреждением, а не видео."""
+    video = sized_file(tmp_path, 46)
+    bot = FakeBot()
+    notifier = TelegramReviewNotifier(
+        bot,  # type: ignore[arg-type]
+        [111],
+        FakeRepository(),  # type: ignore[arg-type]
+        SubtitlesConfig(),
+    )
+
+    await notifier.send_for_review("clip-1", video, version=1)
+
+    assert bot.videos == []
+    assert [chat_id for chat_id, _ in bot.documents] == [111]
+    assert "⚠️ Файл больше 45 МБ" in bot.captions[0]
+
+
+@pytest.mark.asyncio
+async def test_review_notifier_keeps_video_under_limit(tmp_path: Path) -> None:
+    video = sized_file(tmp_path, 44)
+    bot = FakeBot()
+    notifier = TelegramReviewNotifier(
+        bot,  # type: ignore[arg-type]
+        [111],
+        FakeRepository(),  # type: ignore[arg-type]
+        SubtitlesConfig(),
+    )
+
+    await notifier.send_for_review("clip-1", video, version=1)
+
+    assert [chat_id for chat_id, _ in bot.videos] == [111]
+    assert bot.documents == []
+    assert "⚠️" not in bot.captions[0]
+
+
+@pytest.mark.asyncio
+async def test_review_notifier_never_exceeds_bot_api_video_limit(tmp_path: Path) -> None:
+    """Порог из конфига не может поднять планку выше 50 МБ: `sendVideo` упадёт."""
+    video = sized_file(tmp_path, 52)
+    bot = FakeBot()
+    notifier = TelegramReviewNotifier(
+        bot,  # type: ignore[arg-type]
+        [111],
+        FakeRepository(),  # type: ignore[arg-type]
+        SubtitlesConfig(),
+        video_limit_mb=80,
+    )
+
+    await notifier.send_for_review("clip-1", video, version=1)
+
+    assert notifier.video_limit_mb == 50
+    assert bot.videos == []
+    assert [chat_id for chat_id, _ in bot.documents] == [111]
 
 
 @pytest.mark.asyncio

@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from shorteditor.bot.notifications import TelegramReviewNotifier
 from shorteditor.core.config import RenderConfig, SubtitlesConfig
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.pipeline.download import SOURCE_FILENAME
 from shorteditor.pipeline.render import (
     ASS_FILENAME,
+    META_FILENAME,
     RENDER_FILENAME,
     FfmpegRenderer,
     RenderError,
@@ -421,6 +425,13 @@ async def test_step_shrinks_oversized_render_until_it_fits(tmp_path: Path) -> No
     ).stat().st_size == 512 * 1024
     assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
 
+    meta = json.loads((tmp_path / "rendered" / "clip-1" / "v1" / META_FILENAME).read_text("utf-8"))
+    assert meta["render"]["size_bytes"] == 512 * 1024
+    assert meta["render"]["crf"] == 24
+    assert meta["render"]["crf_requested"] == 20
+    assert meta["render"]["shrink_attempts"] == 1
+    assert meta["render"]["oversized"] is False
+
 
 @pytest.mark.asyncio
 async def test_step_gives_up_after_max_shrink_attempts(tmp_path: Path) -> None:
@@ -436,6 +447,66 @@ async def test_step_gives_up_after_max_shrink_attempts(tmp_path: Path) -> None:
 
     assert renderer.crfs == [24, 28]
     assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
+
+    meta = json.loads((tmp_path / "rendered" / "clip-1" / "v1" / META_FILENAME).read_text("utf-8"))
+    assert meta["render"]["crf"] == 28
+    assert meta["render"]["shrink_attempts"] == 2
+    assert meta["render"]["oversized"] is True
+
+
+class RecordingBot:
+    """Just enough of `Bot` to see which method the review notifier picked."""
+
+    def __init__(self) -> None:
+        self.videos: list[str] = []
+        self.documents: list[str] = []
+        self.captions: list[str] = []
+
+    async def send_video(self, chat_id: int, document: object, **kwargs: object) -> SimpleNamespace:
+        self.videos.append(str(getattr(document, "path", "")))
+        self.captions.append(str(kwargs.get("caption") or ""))
+        return SimpleNamespace(message_id=1)
+
+    async def send_document(
+        self, chat_id: int, document: object, **kwargs: object
+    ) -> SimpleNamespace:
+        self.documents.append(str(getattr(document, "path", "")))
+        self.captions.append(str(kwargs.get("caption") or ""))
+        return SimpleNamespace(message_id=2)
+
+
+@pytest.mark.asyncio
+async def test_oversized_render_goes_as_document_and_keeps_status(tmp_path: Path) -> None:
+    """2 усадки не помогли → документ + предупреждение, клип всё равно на модерации."""
+    repository = await prepare_clip(tmp_path)
+    renderer = FakeRenderer(size=2 * 1024 * 1024, shrink_size=2 * 1024 * 1024)
+    bot = RecordingBot()
+    notifier = TelegramReviewNotifier(
+        bot,  # type: ignore[arg-type]
+        [111],
+        repository,
+        SubtitlesConfig(),
+        video_limit_mb=1,
+    )
+
+    await make_step(
+        repository,
+        renderer,
+        tmp_path,
+        render_config=config(directory=str(tmp_path / "rendered"), max_size_mb=1),
+        notifier=notifier,
+    )("clip-1")
+
+    assert renderer.crfs == [24, 28]
+    assert bot.videos == []
+    assert len(bot.documents) == 1
+    assert "⚠️ Файл больше 1 МБ — отправлен документом." in bot.captions[0]
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
+
+    meta = json.loads((tmp_path / "rendered" / "clip-1" / "v1" / META_FILENAME).read_text("utf-8"))
+    assert meta["render"]["oversized"] is True
+    assert meta["render"]["size_bytes"] == 2 * 1024 * 1024
+    assert meta["render"]["crf"] == 28
 
 
 FFMPEG = shutil.which("ffmpeg")
