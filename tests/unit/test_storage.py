@@ -102,6 +102,27 @@ async def test_create_clip_reports_insert_and_duplicate_results(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
+async def test_create_clip_can_store_a_pre_moderation_reject(tmp_path: Path) -> None:
+    db_path = tmp_path / "shorteditor.db"
+    await initialize_database(db_path)
+    repository = ClipRepository(db_path)
+
+    assert await repository.create_clip(
+        "foreign-clip",
+        status=ClipStatus.REJECTED,
+        rejection_reason="language_audio:en:0.95",
+    )
+
+    assert await repository.get_status("foreign-clip") is ClipStatus.REJECTED
+    assert await repository.existing_clip_ids(["foreign-clip"]) == {"foreign-clip"}
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            "SELECT rejection_reason FROM clips WHERE clip_id = 'foreign-clip'"
+        )
+        assert await cursor.fetchone() == ("language_audio:en:0.95",)
+
+
+@pytest.mark.asyncio
 async def test_existing_clip_ids_chunks_input_and_handles_empty_iterable(
     tmp_path: Path,
 ) -> None:

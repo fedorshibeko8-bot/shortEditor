@@ -7,6 +7,7 @@ from typing import Self
 import pytest
 
 from shorteditor.core.config import LanguageDetectionConfig, ParserConfig
+from shorteditor.core.statuses import ClipStatus
 from shorteditor.parser.language import LanguageGuess
 from shorteditor.parser.poller import ClipPoller
 from shorteditor.parser.twitch import TwitchClip, TwitchGame, TwitchUser
@@ -231,7 +232,89 @@ async def test_poller_rejects_clips_with_non_russian_audio_before_sending(tmp_pa
     assert len(bot.photos) == 2
     assert await repository.get_status("ru-clip") is not None
     assert await repository.get_status("unknown-clip") is not None
-    assert await repository.get_status("en-clip") is None
+    assert await repository.get_status("en-clip") is ClipStatus.REJECTED
+
+
+@pytest.mark.asyncio
+async def test_poller_remembers_language_rejects_between_ticks(tmp_path) -> None:
+    """Иноязычный клип не перекачивается и не проверяется заново каждый тик."""
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    bot = FakeBot()
+    detector = FakeLanguageDetector({"en-clip": LanguageGuess("en", 0.95)})
+    client = FakeClient([make_clip("en-clip")])
+    config = ParserConfig(
+        source="html", categories=["Dota 2"], languages=["ru"], min_views=0
+    )
+    poller = ClipPoller(
+        repository,
+        lambda _: client,
+        lambda: config,
+        bot,  # type: ignore[arg-type]
+        123,
+        language_detector=detector,
+    )
+
+    await poller()
+    await poller()
+
+    assert detector.checked == ["en-clip"]
+    assert bot.photos == []
+    assert await repository.get_status("en-clip") is ClipStatus.REJECTED
+
+
+@pytest.mark.asyncio
+async def test_poller_retries_a_new_clip_whose_card_was_not_delivered(tmp_path) -> None:
+    """Клип, оставшийся в `new` после сбоя доставки, отправляется повторно."""
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    await repository.create_clip("retry-me")
+    bot = FakeBot()
+    client = FakeClient([make_clip("retry-me")])
+    config = ParserConfig(source="html", categories=["Dota 2"], min_views=0)
+    poller = ClipPoller(
+        repository,
+        lambda _: client,
+        lambda: config,
+        bot,  # type: ignore[arg-type]
+        123,
+    )
+
+    await poller()
+
+    assert len(bot.photos) == 1
+    assert await repository.get_status("retry-me") is ClipStatus.SENT_TO_ADMIN
+
+
+@pytest.mark.asyncio
+async def test_poller_logs_delivered_cards(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    bot = FakeBot()
+    client = FakeClient([make_clip("one")])
+    config = ParserConfig(source="html", categories=["Dota 2"], min_views=0)
+    poller = ClipPoller(
+        repository,
+        lambda _: client,
+        lambda: config,
+        bot,  # type: ignore[arg-type]
+        123,
+    )
+
+    await poller()
+
+    record = next(
+        item for item in caplog.records if item.event == "parser_poll_succeeded"
+    )
+    assert record.sent == 1
+    assert record.failed == 0
+    assert record.skipped == 0
 
 
 @pytest.mark.asyncio

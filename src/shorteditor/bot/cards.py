@@ -75,21 +75,44 @@ def format_card(card: CandidateCard) -> str:
     )
 
 
+_COMPACT_ACTION = {Decision.APPROVE.value: "a", Decision.REJECT.value: "r"}
+
+
+def _candidate_callback(decision: Decision, clip_id: str) -> str | None:
+    """Return Telegram-safe callback data, or ``None`` when the id is too long.
+
+    The readable ``clip:<action>:<id>`` form is kept while it fits. Long Twitch
+    slugs fall back to ``a:<id>`` / ``r:<id>`` so the card stays actionable
+    instead of failing with ``BUTTON_DATA_INVALID``.
+    """
+    readable = f"clip:{decision.value}:{clip_id}"
+    if len(readable.encode("utf-8")) <= MAX_CALLBACK_BYTES:
+        return readable
+    compact = f"{_COMPACT_ACTION[decision.value]}:{clip_id}"
+    if len(compact.encode("utf-8")) <= MAX_CALLBACK_BYTES:
+        return compact
+    return None
+
+
 def build_keyboard(clip_id: str, *, clip_url: str | None = None) -> InlineKeyboardMarkup:
     if not clip_id or ":" in clip_id:
         raise ValueError("clip_id must be non-empty and contain no colons")
-    rows = [
-        [
-            InlineKeyboardButton(
-                text="✅ Одобрить",
-                callback_data=f"clip:{Decision.APPROVE.value}:{clip_id}",
-            ),
-            InlineKeyboardButton(
-                text="❌ Отклонить",
-                callback_data=f"clip:{Decision.REJECT.value}:{clip_id}",
-            ),
-        ]
-    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    approve = _candidate_callback(Decision.APPROVE, clip_id)
+    reject = _candidate_callback(Decision.REJECT, clip_id)
+    if approve is not None and reject is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(text="✅ Одобрить", callback_data=approve),
+                InlineKeyboardButton(text="❌ Отклонить", callback_data=reject),
+            ]
+        )
+    else:
+        # Delivery still matters more than the buttons: keep the Twitch link.
+        log.warning(
+            "candidate_callback_too_long",
+            extra={"event": "candidate_callback_too_long", "clip_id": clip_id},
+        )
     safe_url = _safe_clip_url(clip_url) if clip_url else None
     if safe_url is not None:
         rows.append(
@@ -99,6 +122,10 @@ def build_keyboard(clip_id: str, *, clip_url: str | None = None) -> InlineKeyboa
 
 
 def parse_callback(data: str) -> tuple[Decision, str] | None:
+    # Compact form used when a long clip id would not fit Telegram's 64-byte cap.
+    if len(data) > 2 and data[0] in {"a", "r"} and data[1] == ":":
+        decision = Decision.APPROVE if data[0] == "a" else Decision.REJECT
+        return decision, data[2:]
     parts = data.split(":")
     if len(parts) != 3 or parts[0] != "clip" or not parts[2]:
         return None

@@ -15,6 +15,7 @@ from shorteditor.bot.cards import (
     send_candidate_to_admins,
 )
 from shorteditor.core.config import ParserConfig
+from shorteditor.core.statuses import ClipStatus
 from shorteditor.parser.filters import (
     FilterResult,
     FilterSettings,
@@ -118,16 +119,27 @@ class ClipPoller:
                     "error": str(exc),
                 },
             )
+        await self._remember_rejections(result)
         limit = config.max_candidates_per_poll
         candidates = result.accepted[:limit]
         flagged_ids = {clip.id for clip in result.flagged}
         sent = 0
         failed = 0
+        skipped = 0
         for clip in candidates:
-            if await self._store(clip):
-                failed += await self._send(clip, clip.id in flagged_ids)
-            else:
+            created = await self._store(clip)
+            if not created:
+                # `existing_clip_ids(skip_new=True)` deliberately keeps clips
+                # left in `new` by a failed card delivery. INSERT OR IGNORE also
+                # returns False for them, so check the status before skipping.
+                status = await self.repository.get_status(clip.id)
+                if status is not ClipStatus.NEW:
+                    skipped += 1
+                    continue
+            if await self._send(clip, clip.id in flagged_ids):
                 failed += 1
+            else:
+                sent += 1
 
         rejection_reasons = Counter(
             reason
@@ -146,6 +158,7 @@ class ClipPoller:
                 "rejection_reasons": dict(rejection_reasons.most_common(8)),
                 "sent": sent,
                 "failed": failed,
+                "skipped": skipped,
                 "duration_ms": round((time.monotonic() - started) * 1000),
             },
         )
@@ -221,18 +234,55 @@ class ClipPoller:
                         clips.append(clip)
         return clips, settings
 
+    async def _remember_rejections(self, result: FilterResult) -> None:
+        """Persist expensive pre-moderation rejects so the next poll skips them.
+
+        Only language rejects are cached: they cost a download plus an ASR pass
+        and stay stable for a given clip. Other rejects are cheap or depend on
+        mutable config, so they remain ephemeral.
+        """
+        for rejected in result.rejected:
+            reason = next(
+                (item for item in rejected.reasons if item.startswith("language_audio:")),
+                None,
+            )
+            if reason is None:
+                continue
+            try:
+                await self._store_rejected(rejected.clip, reason)
+            except Exception as exc:  # noqa: BLE001 - caching must not break the tick
+                logger.warning(
+                    "parser_reject_store_failed",
+                    extra={
+                        "event": "parser_reject_store_failed",
+                        "stage": "parser",
+                        "clip_id": rejected.clip.id,
+                        "error": str(exc),
+                    },
+                )
+
+    def _clip_fields(self, clip: TwitchClip) -> dict[str, Any]:
+        return {
+            "title": clip.title,
+            "channel_login": clip.broadcaster_login or clip.broadcaster_id,
+            "channel_name": clip.broadcaster_name or clip.broadcaster_login,
+            "category_id": clip.game_id,
+            "category_name": clip.game_name or clip.game_id,
+            "clip_url": clip.url,
+            "duration_sec": clip.duration,
+            "views": clip.view_count,
+            "created_at": clip.created_at.isoformat().replace("+00:00", "Z"),
+        }
+
     async def _store(self, clip: TwitchClip) -> bool:
+        return await self.repository.create_clip(clip.id, **self._clip_fields(clip))
+
+    async def _store_rejected(self, clip: TwitchClip, reason: str) -> bool:
         return await self.repository.create_clip(
             clip.id,
-            title=clip.title,
-            channel_login=clip.broadcaster_login or clip.broadcaster_id,
-            channel_name=clip.broadcaster_name or clip.broadcaster_login,
-            category_id=clip.game_id,
-            category_name=clip.game_name or clip.game_id,
-            clip_url=clip.url,
-            duration_sec=clip.duration,
-            views=clip.view_count,
-            created_at=clip.created_at.isoformat().replace("+00:00", "Z"),
+            status=ClipStatus.REJECTED,
+            rejection_reason=reason,
+            **self._clip_fields(clip),
         )
 
     async def _send(self, clip: TwitchClip, flagged: bool) -> int:

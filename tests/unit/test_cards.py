@@ -123,11 +123,40 @@ def test_build_keyboard_skips_unsafe_link() -> None:
     assert len(keyboard.inline_keyboard) == 1
 
 
+def test_build_keyboard_uses_compact_callbacks_for_long_clip_ids() -> None:
+    clip_id = "x" * 54
+    keyboard = build_keyboard(clip_id)
+
+    datas = [button.callback_data for button in keyboard.inline_keyboard[0]]
+    assert datas == [f"a:{clip_id}", f"r:{clip_id}"]
+    assert all(len(data.encode("utf-8")) <= 64 for data in datas if data)
+
+
+def test_build_keyboard_omits_actions_when_even_compact_form_is_too_long() -> None:
+    keyboard = build_keyboard("x" * 63, clip_url="https://clips.twitch.tv/x")
+
+    assert len(keyboard.inline_keyboard) == 1
+    assert keyboard.inline_keyboard[0][0].url == "https://clips.twitch.tv/x"
+    assert keyboard.inline_keyboard[0][0].callback_data is None
+
+
+def test_compact_callback_roundtrip_for_long_clip_id() -> None:
+    clip_id = "SucculentAdventurousRhinocerosGivePLZ-eCCjHd6niPAxcPw1"
+    keyboard = build_keyboard(clip_id)
+
+    datas = [button.callback_data for button in keyboard.inline_keyboard[0]]
+    assert datas == [f"a:{clip_id}", f"r:{clip_id}"]
+    assert parse_callback(datas[0]) == (Decision.APPROVE, clip_id)
+    assert parse_callback(datas[1]) == (Decision.REJECT, clip_id)
+
+
 @pytest.mark.parametrize(
     ("data", "expected"),
     [
         ("clip:approve:id-1", (Decision.APPROVE, "id-1")),
         ("clip:reject:id_2", (Decision.REJECT, "id_2")),
+        ("a:id-1", (Decision.APPROVE, "id-1")),
+        ("r:id_2", (Decision.REJECT, "id_2")),
     ],
 )
 def test_parse_callback_accepts_known_actions(data, expected) -> None:
@@ -144,6 +173,9 @@ def test_parse_callback_accepts_known_actions(data, expected) -> None:
         "clip:APPROVE:id",
         "clip:approve:id:extra",
         "clip::id",
+        "a:",
+        "r:",
+        "x:id",
     ),
 )
 def test_parse_callback_rejects_malformed_data(data: str) -> None:
