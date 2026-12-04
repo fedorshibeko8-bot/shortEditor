@@ -4,7 +4,7 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 async def initialize_database(database_path: str | Path) -> None:
@@ -45,6 +45,10 @@ async def initialize_database(database_path: str | Path) -> None:
                 card_chat_id INTEGER,
                 card_message_id INTEGER,
                 card_caption TEXT,
+                owner_id INTEGER,
+                owner_name TEXT,
+                admin_claimed_at TEXT,
+                claim_deadline TEXT,
                 rejection_reason TEXT,
                 attempt_count INTEGER NOT NULL DEFAULT 0,
                 worker_claim TEXT,
@@ -62,6 +66,10 @@ async def initialize_database(database_path: str | Path) -> None:
             ("card_chat_id", "INTEGER"),
             ("card_message_id", "INTEGER"),
             ("card_caption", "TEXT"),
+            ("owner_id", "INTEGER"),
+            ("owner_name", "TEXT"),
+            ("admin_claimed_at", "TEXT"),
+            ("claim_deadline", "TEXT"),
             ("rejection_reason", "TEXT"),
             ("worker_claim", "TEXT"),
             ("claimed_at", "TEXT"),
@@ -76,6 +84,29 @@ async def initialize_database(database_path: str | Path) -> None:
 
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_clips_status_sent_at ON clips(status, sent_to_admin_at)"
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS clip_cards (
+                clip_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                caption TEXT,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                PRIMARY KEY (clip_id, stage, chat_id),
+                FOREIGN KEY (clip_id) REFERENCES clips(clip_id) ON DELETE CASCADE
+            )
+            """
+        )
+        # Один админ — один активный перехват. `claim_deadline` очищается при
+        # решении/тайм-ауте, поэтому индекс не мешает брать следующие клипы.
+        await db.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_clips_active_owner
+            ON clips(owner_id)
+            WHERE owner_id IS NOT NULL AND claim_deadline IS NOT NULL
+            """
         )
         await db.execute(
             """
@@ -167,7 +198,15 @@ async def initialize_database(database_path: str | Path) -> None:
                 "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
                 (4,),
             )
+        if current_version < 5:
+            # v5 added the `clips`/`renders` bookkeeping columns via the ALTER
+            # loop above; only the marker is missing.
+            await db.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
+                (5,),
+            )
         if current_version < SCHEMA_VERSION:
+            # v6 adds admin claims and the `clip_cards` table (applied above).
             await db.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
                 (SCHEMA_VERSION,),

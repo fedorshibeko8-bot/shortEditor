@@ -39,6 +39,53 @@ class CandidateAlreadySent(ValueError):
     pass
 
 
+class NoFreeAdmins(RuntimeError):
+    """Every admin is busy with another card, so nothing was delivered."""
+
+
+TAKE_CALLBACK_PREFIX = "take"
+COMPACT_TAKE_PREFIX = "t"
+
+
+def _take_callback(clip_id: str) -> str | None:
+    readable = f"{TAKE_CALLBACK_PREFIX}:{clip_id}"
+    if len(readable.encode("utf-8")) <= MAX_CALLBACK_BYTES:
+        return readable
+    compact = f"{COMPACT_TAKE_PREFIX}:{clip_id}"
+    if len(compact.encode("utf-8")) <= MAX_CALLBACK_BYTES:
+        return compact
+    return None
+
+
+def parse_take_callback(data: str) -> str | None:
+    for prefix in (f"{TAKE_CALLBACK_PREFIX}:", f"{COMPACT_TAKE_PREFIX}:"):
+        if data.startswith(prefix):
+            clip_id = data[len(prefix) :]
+            return clip_id or None
+    return None
+
+
+def build_claim_keyboard(
+    clip_id: str, *, clip_url: str | None = None
+) -> InlineKeyboardMarkup:
+    """A card that is still in the queue: only «Взять инициативу»."""
+    rows: list[list[InlineKeyboardButton]] = []
+    data = _take_callback(clip_id)
+    if data is None:
+        log.warning(
+            "candidate_callback_too_long",
+            extra={"event": "candidate_callback_too_long", "clip_id": clip_id},
+        )
+    else:
+        rows.append(
+            [InlineKeyboardButton(text="✋ Взять инициативу", callback_data=data)]
+        )
+    safe_url = _safe_clip_url(clip_url) if clip_url else None
+    if safe_url is not None:
+        rows.append([InlineKeyboardButton(text="🎬 Открыть на Twitch", url=safe_url)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def _safe_clip_url(url: str) -> str | None:
     if any(character.isspace() or ord(character) < 32 for character in url):
         return None
@@ -142,18 +189,23 @@ async def send_candidate_to_admins(
     card: CandidateCard,
     repository: ClipRepository,
 ) -> int:
-    """Send the card to every admin, then register it once for TTL tracking."""
+    """Announce a candidate only to admins who are not busy with another card."""
     ids = tuple(chat_ids)
     if not ids:
         raise ValueError("at least one admin id is required")
     if await repository.get_status(card.clip_id) != ClipStatus.NEW:
         raise CandidateAlreadySent(f"Candidate {card.clip_id} is not new")
 
+    busy = await repository.busy_admin_ids(ids)
+    recipients = tuple(chat_id for chat_id in ids if chat_id not in busy)
+    if not recipients:
+        raise NoFreeAdmins(f"Candidate {card.clip_id}: every admin is busy")
+
     caption = format_card(card)
-    reply_markup = build_keyboard(card.clip_id, clip_url=card.clip_url)
+    reply_markup = build_claim_keyboard(card.clip_id, clip_url=card.clip_url)
     delivered: list[tuple[int, int]] = []
     errors: list[Exception] = []
-    for chat_id in ids:
+    for chat_id in recipients:
         try:
             message = await bot.send_photo(
                 chat_id=chat_id,
@@ -183,6 +235,11 @@ async def send_candidate_to_admins(
             raise errors[-1]
         raise RuntimeError(f"Candidate {card.clip_id} could not be delivered to any admin")
 
+    await repository.record_cards(
+        card.clip_id,
+        "candidate",
+        [(chat_id, message_id, caption) for chat_id, message_id in delivered],
+    )
     # Reference the chat that actually received the card: expiry edits/deletes it.
     registered = await repository.mark_sent_to_admin(
         card.clip_id,

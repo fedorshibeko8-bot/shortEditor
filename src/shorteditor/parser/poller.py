@@ -12,6 +12,7 @@ from aiogram import Bot
 from shorteditor.bot.cards import (
     CandidateAlreadySent,
     CandidateCard,
+    NoFreeAdmins,
     send_candidate_to_admins,
 )
 from shorteditor.core.config import ParserConfig
@@ -307,6 +308,17 @@ class ClipPoller:
                 self._bot, targets or self._admin_ids, card, self.repository
             )
         except CandidateAlreadySent:
+            return 0
+        except NoFreeAdmins as exc:
+            logger.info(
+                "parser_candidate_deferred",
+                extra={
+                    "event": "parser_candidate_deferred",
+                    "stage": "parser",
+                    "clip_id": clip.id,
+                    "reason": str(exc),
+                },
+            )
             return 0
         except Exception as exc:  # noqa: BLE001 - one bad card must not stop the tick
             logger.warning(

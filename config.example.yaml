@@ -54,6 +54,8 @@ parser:
   max_candidates_per_poll: 20
   candidate_ttl_hours: 24
   candidate_ttl_scan_minutes: 10
+  claim_timeout_minutes: 10       # бездействие владельца карточки
+  claim_scan_minutes: 1           # как часто возвращать просроченные карточки
   journal_retention_days: 7       # чистить клипы/события старше 7 суток
   language_detection:
     enabled: true
