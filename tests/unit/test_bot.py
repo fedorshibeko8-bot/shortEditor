@@ -33,7 +33,7 @@ def test_scheduler_registers_only_supplied_callbacks_with_configured_schedules()
 
 @pytest.mark.asyncio
 async def test_admin_middleware_rejects_foreign_id() -> None:
-    middleware = AdminOnlyMiddleware(admin_id=123)
+    middleware = AdminOnlyMiddleware(admin_ids=[123])
     called = False
 
     async def handler(event: object, data: dict[str, object]) -> str:
@@ -50,7 +50,7 @@ async def test_admin_middleware_rejects_foreign_id() -> None:
 
 @pytest.mark.asyncio
 async def test_admin_middleware_accepts_admin_id() -> None:
-    middleware = AdminOnlyMiddleware(admin_id=123)
+    middleware = AdminOnlyMiddleware(admin_ids=[123])
 
     async def handler(event: object, data: dict[str, object]) -> str:
         return "handler-called"

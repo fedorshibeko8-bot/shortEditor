@@ -9,7 +9,8 @@ from shorteditor.pipeline.cleanup import ClipCleaner
 from shorteditor.pipeline.render import build_lines
 from shorteditor.pipeline.text import TextOverrideError, validate_text_override
 from shorteditor.pipeline.transcribe import words_from_json
-from shorteditor.storage.repository import ClipRepository, RenderOptions
+from shorteditor.storage.repository import ClipRepository, Publication, RenderOptions
+from shorteditor.storage.telegram_publisher import ClipPublisher
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,7 @@ class ReviewOutcome(str, Enum):
     ALREADY_PROCESSED = "already_processed"
     NOT_FOUND = "not_found"
     INVALID_STATE = "invalid_state"
+    PUBLISH_FAILED = "publish_failed"
 
 
 def effective_mode(options: RenderOptions | None, config: SubtitlesConfig) -> str:
@@ -131,11 +133,12 @@ async def publish_clip(
     clip_id: str,
     *,
     comment: str | None = None,
+    publisher: ClipPublisher | None = None,
 ) -> ReviewOutcome:
-    """«Опубликовать»: close the review and mark the clip published.
+    """«Опубликовать»: store the render, then close moderation #2.
 
-    The R2 upload is S4-01; it plugs in before this transition, so the status
-    machine already ends in `published` here (ADR D-032).
+    Without a publisher the status still becomes `published` for backward
+    compatibility with existing tests; production wiring always passes one.
     """
     status = await repository.get_status(clip_id)
     if status is None:
@@ -145,18 +148,50 @@ async def publish_clip(
     if status is not ClipStatus.SENT_FOR_REVIEW:
         return ReviewOutcome.INVALID_STATE
 
-    changed = await repository.finish_review(clip_id, ClipStatus.PUBLISHED, comment=comment)
+    publication: Publication | None = None
+    if publisher is not None:
+        try:
+            publication = await publisher.publish(clip_id)
+        except Exception as exc:  # noqa: BLE001 - upload failure must not close review
+            logger.error(
+                "publication_failed",
+                extra={
+                    "event": "publication_failed",
+                    "stage": "review",
+                    "clip_id": clip_id,
+                    "error": str(exc),
+                },
+            )
+            return ReviewOutcome.PUBLISH_FAILED
+
+    changed = await repository.finish_review(
+        clip_id,
+        ClipStatus.PUBLISHED,
+        comment=comment,
+        publication=publication,
+    )
     if not changed:
         return ReviewOutcome.INVALID_STATE
-    logger.warning(
-        "publish_without_upload",
-        extra={
-            "event": "publish_without_upload",
-            "stage": "review",
-            "clip_id": clip_id,
-            "reason": "R2 upload lands in S4-01",
-        },
-    )
+    if publisher is None:
+        logger.warning(
+            "publish_without_upload",
+            extra={
+                "event": "publish_without_upload",
+                "stage": "review",
+                "clip_id": clip_id,
+                "reason": "no publisher configured",
+            },
+        )
+    else:
+        logger.info(
+            "publication_succeeded",
+            extra={
+                "event": "publication_succeeded",
+                "stage": "review",
+                "clip_id": clip_id,
+                "url": publication.url if publication else None,
+            },
+        )
     return ReviewOutcome.APPLIED
 
 

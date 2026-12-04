@@ -29,6 +29,7 @@ from shorteditor.core.statuses import ClipStatus, InvalidStatusTransitionError
 from shorteditor.pipeline.cleanup import ClipCleaner
 from shorteditor.pipeline.text import TextOverrideError
 from shorteditor.storage.repository import ClipRepository, RenderOptions
+from shorteditor.storage.telegram_publisher import ClipPublisher
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,7 @@ def create_handlers(
     *,
     subtitles_config: SubtitlesConfig | None = None,
     cleaner: ClipCleaner | None = None,
+    publisher: ClipPublisher | None = None,
 ) -> Router:
     router = Router(name="bot")
     clip_repository = repository or ClipRepository(database_path)
@@ -292,7 +294,15 @@ def create_handlers(
         )
 
         if action is ReviewAction.PUBLISH:
-            outcome = await review.publish_clip(clip_repository, clip_id)
+            outcome = await review.publish_clip(
+                clip_repository, clip_id, publisher=publisher
+            )
+            if outcome is review.ReviewOutcome.PUBLISH_FAILED:
+                await query.answer(
+                    "Не удалось загрузить файл в канал — попробуйте ещё раз",
+                    show_alert=True,
+                )
+                return
             await _finish_review(query, outcome, "Опубликовано", "Уже опубликовано")
             return
 

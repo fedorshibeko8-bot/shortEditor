@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
+import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -31,6 +33,33 @@ class CommandResult:
 CommandRunner = Callable[[Sequence[str], float], Awaitable[CommandResult]]
 
 
+def _resolve_executable(command: str) -> str:
+    """Find a binary in PATH or next to the running interpreter.
+
+    A bot started as `.venv312/Scripts/python.exe -m shorteditor.bot` does not
+    have `.venv312/Scripts` in PATH, so bare `yt-dlp`/`ffmpeg` would fail with
+    WinError 2 on Windows even though the package is installed.
+    """
+    if os.sep in command or (os.altsep and os.altsep in command):
+        return command
+    found = shutil.which(command)
+    if found:
+        return found
+    interpreter_dir = Path(sys.executable).parent
+    candidates = (
+        f"{command}.exe",
+        command,
+    ) if os.name == "nt" else (
+        command,
+        f"{command}.exe",
+    )
+    for candidate in candidates:
+        path = interpreter_dir / candidate
+        if path.is_file():
+            return str(path)
+    return command
+
+
 async def run_command(
     args: Sequence[str],
     timeout: float,
@@ -40,9 +69,11 @@ async def run_command(
     """Run an external command and capture its output, killing it on timeout."""
     if timeout <= 0:
         raise ValueError("timeout must be greater than 0")
+    executable = _resolve_executable(str(args[0]))
     try:
         process = await asyncio.create_subprocess_exec(
-            *args,
+            executable,
+            *args[1:],
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

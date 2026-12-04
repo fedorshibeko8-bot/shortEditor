@@ -16,7 +16,8 @@ from aiogram.exceptions import AiogramError, TelegramNetworkError
 from aiogram.types import BotCommand
 from pydantic import ValidationError
 
-from shorteditor.bot.expiry import expire_candidates
+from shorteditor.bot.admin_health import AdminReachability
+from shorteditor.bot.expiry import cleanup_journal, expire_candidates
 from shorteditor.bot.handlers import create_handlers
 from shorteditor.bot.middleware import AdminOnlyMiddleware
 from shorteditor.bot.notifications import TelegramNotifier, TelegramReviewNotifier
@@ -31,6 +32,11 @@ from shorteditor.core.scheduler import (
 )
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.core.worker import StepHandler, Worker
+from shorteditor.parser.language import AudioLanguageDetector
+from shorteditor.parser.nsfw import OnnxSexualChecker
+from shorteditor.parser.poller import ClipPoller
+from shorteditor.parser.twitch import TwitchHelixClient
+from shorteditor.parser.web import WebClipsClient
 from shorteditor.pipeline.audio import FfmpegAudioExtractor
 from shorteditor.pipeline.cleanup import ClipCleaner
 from shorteditor.pipeline.download import DownloadStep, FfprobeProbe, YtDlpFetcher
@@ -38,6 +44,7 @@ from shorteditor.pipeline.render import FfmpegRenderer, RenderStep, ReviewNotifi
 from shorteditor.pipeline.transcribe import Transcriber, TranscribeStep
 from shorteditor.storage.database import initialize_database
 from shorteditor.storage.repository import ClipRepository
+from shorteditor.storage.telegram_publisher import TelegramChannelPublisher
 
 DATABASE_PATH = Path("data/shorteditor.db")
 SchedulerCallback = Callable[[], Awaitable[None]]
@@ -56,6 +63,8 @@ def _build_scheduler_jobs(
         "parser_poll": IntervalSchedule(poll_interval_minutes * 60),
         "daily_digest": DailySchedule.from_string(digest_at, ZoneInfo(tz)),
         "candidate_ttl_scan": IntervalSchedule(candidate_ttl_scan_minutes * 60),
+        "journal_cleanup": IntervalSchedule(candidate_ttl_scan_minutes * 60),
+        "admin_health": IntervalSchedule(candidate_ttl_scan_minutes * 60),
         "disk_check": IntervalSchedule(disk_check_minutes * 60),
     }
     unknown_jobs = set(callbacks) - supported_jobs.keys()
@@ -142,21 +151,32 @@ class BotApplication:
         await initialize_database(self.database_path)
         repository = ClipRepository(self.database_path)
 
+        if settings.telegram_storage_channel_id is None:
+            raise RuntimeError(
+                "TELEGRAM_STORAGE_CHANNEL_ID is required for Telegram channel storage"
+            )
         self.bot = Bot(settings.telegram_bot_token)
         bot = self.bot
-        notifier = TelegramNotifier(self.bot, settings.telegram_admin_id)
+        publisher = TelegramChannelPublisher(
+            bot, settings.telegram_storage_channel_id, repository
+        )
+        admin_ids = tuple(settings.telegram_admin_ids)
+        reachability = AdminReachability(admin_ids)
+        await reachability.refresh(bot)
+        notifier = TelegramNotifier(self.bot, admin_ids, skip_ids=reachability)
         review_notifier = TelegramReviewNotifier(
             self.bot,
-            settings.telegram_admin_id,
+            admin_ids,
             repository,
             config.subtitles,
+            skip_ids=reachability,
         )
         cleaner = ClipCleaner(
             (config.download.directory, config.audio.directory, config.render.directory)
         )
         self.dispatcher = Dispatcher()
-        self.dispatcher.message.middleware(AdminOnlyMiddleware(settings.telegram_admin_id))
-        self.dispatcher.callback_query.middleware(AdminOnlyMiddleware(settings.telegram_admin_id))
+        self.dispatcher.message.middleware(AdminOnlyMiddleware(admin_ids))
+        self.dispatcher.callback_query.middleware(AdminOnlyMiddleware(admin_ids))
         self.dispatcher.include_router(
             create_handlers(
                 self.database_path,
@@ -165,6 +185,7 @@ class BotApplication:
                 config_manager=self.config_manager,
                 subtitles_config=config.subtitles,
                 cleaner=cleaner,
+                publisher=publisher,
             )
         )
         await self.bot.set_my_commands(
@@ -197,6 +218,40 @@ class BotApplication:
         self.worker_task = asyncio.create_task(self.worker.run(), name="clip-worker")
 
         jobs = dict(self.scheduler_jobs)
+        if "parser_poll" not in jobs:
+            if config.parser.source == "helix":
+                if not settings.twitch_client_id or not settings.twitch_client_secret:
+                    raise RuntimeError(
+                        "parser.source=helix requires TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET"
+                    )
+
+                def client_factory(parser_config):  # type: ignore[no-untyped-def]
+                    return TwitchHelixClient(
+                        settings.twitch_client_id,  # type: ignore[arg-type]
+                        settings.twitch_client_secret,  # type: ignore[arg-type]
+                        config=parser_config,
+                    )
+
+            else:
+
+                def client_factory(parser_config):  # type: ignore[no-untyped-def]
+                    return WebClipsClient(parser_config)
+
+            assert self.config_manager is not None
+            jobs["parser_poll"] = ClipPoller(
+                repository,
+                client_factory,
+                lambda: self.config_manager.parser,  # type: ignore[union-attr]
+                self.bot,
+                admin_ids,
+                sexual_checker=OnnxSexualChecker(config.parser.sexual_filter),
+                language_detector=AudioLanguageDetector(
+                    config.parser.language_detection,
+                    config.download,
+                    config.audio,
+                ),
+                skip_ids=reachability,
+            )
         if "disk_check" not in jobs:
             disk_guard = DiskGuard(
                 self.database_path.parent,
@@ -211,6 +266,14 @@ class BotApplication:
                 repository,
                 bot,
                 config.parser.candidate_ttl_hours,
+            )
+        if "admin_health" not in jobs:
+            jobs["admin_health"] = partial(reachability.refresh, bot)
+        if "journal_cleanup" not in jobs:
+            jobs["journal_cleanup"] = partial(
+                cleanup_journal,
+                repository,
+                config.parser.journal_retention_days,
             )
 
         scheduled_jobs = _build_scheduler_jobs(
@@ -300,6 +363,8 @@ async def run() -> int:
         env_names = {
             "telegram_bot_token": "TELEGRAM_BOT_TOKEN",
             "telegram_admin_id": "TELEGRAM_ADMIN_ID",
+            "telegram_admin_ids": "TELEGRAM_ADMIN_IDS",
+            "telegram_storage_channel_id": "TELEGRAM_STORAGE_CHANNEL_ID",
             "twitch_client_id": "TWITCH_CLIENT_ID",
             "twitch_client_secret": "TWITCH_CLIENT_SECRET",
             "r2_account_id": "R2_ACCOUNT_ID",

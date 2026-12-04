@@ -21,7 +21,9 @@ from shorteditor.pipeline.transcribe import (
     apply_glossary,
     build_provider,
     fallback_reasons,
+    leading_energy_db,
     load_wav_samples,
+    starts_late,
     wav_duration,
     words_from_json,
     words_to_json,
@@ -38,6 +40,29 @@ def make_wav(path: Path, seconds: float = 1.0, rate: int = 16_000) -> Path:
         stream.setframerate(rate)
         stream.writeframes(b"\x00\x00" * int(rate * seconds))
     return path
+
+
+def make_tone_wav(path: Path, seconds: float = 6.0, rate: int = 16_000) -> Path:
+    """WAV with a loud 440 Hz tone: the beginning is audibly not silent."""
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    t = np.arange(int(rate * seconds), dtype=np.float32) / rate
+    samples = (0.5 * np.sin(2 * np.pi * 440 * t) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(rate)
+        stream.writeframes(samples.tobytes())
+    return path
+
+
+def late_words(start: float = 3.0, count: int = 6, duration: float = 0.4) -> tuple[Word, ...]:
+    """Good quality transcript that begins long after the audio started."""
+    return tuple(
+        Word(start=start + index * duration, end=start + (index + 1) * duration, text=f"слово{index}")
+        for index in range(count)
+    )
 
 
 def config(**overrides: object) -> TranscribeConfig:
@@ -437,3 +462,96 @@ async def test_transcript_helpers_persist_in_sqlite(tmp_path: Path) -> None:
             "SELECT transcript_json FROM clips WHERE clip_id = 'clip-1'"
         )
         assert await cursor.fetchone() == ("[]",)
+
+
+def test_leading_energy_db_distinguishes_silence_from_speech(tmp_path: Path) -> None:
+    silent = make_wav(tmp_path / "silent.wav", seconds=3.0)
+    loud = make_tone_wav(tmp_path / "loud.wav", seconds=3.0)
+
+    assert leading_energy_db(silent, 2.0) is not None
+    assert leading_energy_db(silent, 2.0) < -30
+    assert leading_energy_db(loud, 2.0) > -30
+    assert leading_energy_db(loud, 0.0) is None
+
+
+def test_starts_late_ignores_silent_intro(tmp_path: Path) -> None:
+    silent = make_wav(tmp_path / "silent.wav", seconds=6.0)
+    loud = make_tone_wav(tmp_path / "loud.wav", seconds=6.0)
+
+    assert starts_late(silent, late_words()) is False
+    assert starts_late(loud, late_words()) is True
+    assert starts_late(loud, good_words()) is False
+    assert starts_late(loud, ()) is False
+
+
+@pytest.mark.asyncio
+async def test_late_start_triggers_second_decoding(tmp_path: Path) -> None:
+    audio = make_tone_wav(tmp_path / "audio.wav", seconds=6.0)
+    provider = StubProvider(
+        Transcription(words=late_words()),
+        Transcription(words=good_words(count=6, duration=5.0)),
+    )
+    transcriber = Transcriber(config(), provider=provider)
+
+    words = await transcriber.transcribe(audio)
+
+    assert [call["model"] for call in provider.calls] == ["medium", "large-v3"]
+    assert words[0].start == 0.0
+
+
+@pytest.mark.asyncio
+async def test_late_start_never_fails_the_clip(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("WARNING")
+    audio = make_tone_wav(tmp_path / "audio.wav", seconds=6.0)
+    provider = StubProvider(Transcription(words=late_words()), Transcription(words=late_words()))
+    transcriber = Transcriber(config(), provider=provider)
+
+    words = await transcriber.transcribe(audio)
+
+    assert len(words) == 6
+    assert any(record.event == "transcribe_late_start" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_full_coverage_transcript_survives_no_speech_claim(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Громкий фон заставляет whisper считать речь тишиной — не теряем клип."""
+    caplog.set_level("WARNING")
+    audio = make_tone_wav(tmp_path / "audio.wav", seconds=6.0)
+    full = tuple(Word(index * 0.9, (index + 1) * 0.9, f"слово{index}") for index in range(6))
+    high_no_speech = Transcription(
+        words=full,
+        segments=(
+            SegmentQuality(0, 3, no_speech_prob=0.9),
+            SegmentQuality(3, 6, no_speech_prob=0.9),
+        ),
+    )
+    provider = StubProvider(Transcription(words=(Word(0.0, 0.1, "да"),)), high_no_speech)
+    transcriber = Transcriber(config(), provider=provider)
+
+    words = await transcriber.transcribe(audio)
+
+    assert len(words) == 6
+    assert any(record.event == "transcribe_no_speech_ignored" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_partial_transcript_still_fails_on_no_speech_claim(tmp_path: Path) -> None:
+    """Обрезанный транскрипт по-прежнему не проходит: покрытие неполное."""
+    audio = make_tone_wav(tmp_path / "audio.wav", seconds=6.0)
+    partial = tuple(Word(3.0 + index * 0.4, 3.4 + index * 0.4, f"слово{index}") for index in range(6))
+    high_no_speech = Transcription(
+        words=partial,
+        segments=(
+            SegmentQuality(0, 3, no_speech_prob=0.9),
+            SegmentQuality(3, 6, no_speech_prob=0.9),
+        ),
+    )
+    provider = StubProvider(Transcription(words=(Word(0.0, 0.1, "да"),)), high_no_speech)
+    transcriber = Transcriber(config(), provider=provider)
+
+    with pytest.raises(TranscriptionError, match="high_no_speech_prob"):
+        await transcriber.transcribe(audio)

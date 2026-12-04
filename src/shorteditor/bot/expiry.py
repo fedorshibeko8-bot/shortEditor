@@ -12,6 +12,29 @@ EXPIRED_MARK = "⏳ Просрочено"
 _EMPTY_KEYBOARD = InlineKeyboardMarkup(inline_keyboard=[])
 
 
+async def cleanup_journal(
+    repository: ClipRepository,
+    days: int,
+    *,
+    logger: logging.Logger | None = None,
+) -> tuple[int, int]:
+    """Drop old clip/event rows so the dedup journal does not grow forever."""
+    log = logger or logging.getLogger(__name__)
+    clips, events = await repository.cleanup_old_records(days)
+    if clips or events:
+        log.info(
+            "journal_cleanup_done",
+            extra={
+                "event": "journal_cleanup_done",
+                "stage": "parser",
+                "days": days,
+                "clips": clips,
+                "events": events,
+            },
+        )
+    return clips, events
+
+
 async def expire_candidates(
     repository: ClipRepository,
     bot: Bot,

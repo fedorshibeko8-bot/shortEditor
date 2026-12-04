@@ -13,6 +13,7 @@ from shorteditor.bot.cards import (
     format_card,
     parse_callback,
     send_candidate,
+    send_candidate_to_admins,
 )
 from shorteditor.bot.handlers import DecisionOutcome, apply_decision
 from shorteditor.core.statuses import ClipStatus
@@ -82,6 +83,16 @@ def test_format_card_accepts_only_http_and_https_links() -> None:
         "https://[malformed",
     ):
         assert "<a href=" not in format_card(_card(clip_url=url))
+
+
+def test_format_card_shows_warning_line() -> None:
+    caption = format_card(_card(warning="возможен 18+ контент, проверь превью"))
+
+    assert "⚠️ возможен 18+ контент, проверь превью" in caption
+
+
+def test_format_card_omits_warning_by_default() -> None:
+    assert "⚠️" not in format_card(_card())
 
 
 def test_build_keyboard_has_exact_callback_data() -> None:
@@ -217,6 +228,64 @@ async def test_send_error_leaves_status_new(tmp_path) -> None:
         await send_candidate(bot, 77, _card(), repository)  # type: ignore[arg-type]
 
     assert await repository.get_status("clip-1") == ClipStatus.NEW
+
+
+class FakeMultiAdminBot:
+    """Sends successfully only to admins listed in `reachable`."""
+
+    def __init__(self, reachable: set[int], *, next_message_id: int = 900) -> None:
+        self.reachable = reachable
+        self.next_message_id = next_message_id
+        self.calls: list[int] = []
+
+    async def send_photo(self, **kwargs: object) -> SimpleNamespace:
+        chat_id = int(kwargs["chat_id"])  # type: ignore[arg-type]
+        self.calls.append(chat_id)
+        if chat_id not in self.reachable:
+            raise RuntimeError("Telegram server says - Bad Request: chat not found")
+        self.next_message_id += 1
+        return SimpleNamespace(message_id=self.next_message_id)
+
+
+@pytest.mark.asyncio
+async def test_send_candidate_to_admins_records_chat_that_received_the_card(
+    tmp_path,
+) -> None:
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    await repository.create_clip("clip-1")
+    # Первый админ недоступен — ссылка на карточку должна указывать на второго.
+    bot = FakeMultiAdminBot(reachable={222}, next_message_id=900)
+
+    await send_candidate_to_admins(bot, [111, 222], _card(), repository)  # type: ignore[arg-type]
+
+    async with aiosqlite.connect(database_path) as db:
+        cursor = await db.execute(
+            "SELECT card_chat_id, card_message_id FROM clips WHERE clip_id = 'clip-1'"
+        )
+        assert await cursor.fetchone() == (222, 901)
+    assert bot.calls == [111, 222]
+
+
+@pytest.mark.asyncio
+async def test_send_candidate_to_admins_logs_each_unreachable_admin(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("WARNING")
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    await repository.create_clip("clip-1")
+    bot = FakeMultiAdminBot(reachable={222})
+
+    await send_candidate_to_admins(bot, [111, 333, 222], _card(), repository)  # type: ignore[arg-type]
+
+    failed = [
+        record for record in caplog.records if record.event == "candidate_card_delivery_failed"
+    ]
+    assert [record.chat_id for record in failed] == [111, 333]
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_TO_ADMIN
 
 
 @pytest.mark.asyncio

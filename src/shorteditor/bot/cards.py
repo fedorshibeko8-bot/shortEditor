@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import html
+import logging
+from collections.abc import Collection
 from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import urlsplit
@@ -10,6 +12,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.storage.repository import ClipRepository
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -22,6 +26,8 @@ class CandidateCard:
     views: int
     clip_url: str
     thumbnail_url: str
+    # Предупреждение админу, например «возможен 18+ контент» (SPEC §3.1).
+    warning: str | None = None
 
 
 class Decision(str, Enum):
@@ -57,6 +63,7 @@ def format_card(card: CandidateCard) -> str:
         if safe_url is not None
         else ""
     )
+    warning = f"\n⚠️ {html.escape(card.warning)}" if card.warning else ""
     return (
         f"<b>{html.escape(card.title)}</b>\n"
         f"Автор: {html.escape(card.channel_name)}\n"
@@ -64,6 +71,7 @@ def format_card(card: CandidateCard) -> str:
         f"Длительность: {duration} сек\n"
         f"Просмотры: {views}"
         f"{link}"
+        f"{warning}"
     )
 
 
@@ -101,32 +109,73 @@ def parse_callback(data: str) -> tuple[Decision, str] | None:
     return decision, parts[2]
 
 
+async def send_candidate_to_admins(
+    bot: Bot,
+    chat_ids: Collection[int],
+    card: CandidateCard,
+    repository: ClipRepository,
+) -> int:
+    """Send the card to every admin, then register it once for TTL tracking."""
+    ids = tuple(chat_ids)
+    if not ids:
+        raise ValueError("at least one admin id is required")
+    if await repository.get_status(card.clip_id) != ClipStatus.NEW:
+        raise CandidateAlreadySent(f"Candidate {card.clip_id} is not new")
+
+    caption = format_card(card)
+    reply_markup = build_keyboard(card.clip_id, clip_url=card.clip_url)
+    delivered: list[tuple[int, int]] = []
+    errors: list[Exception] = []
+    for chat_id in ids:
+        try:
+            message = await bot.send_photo(
+                chat_id=chat_id,
+                photo=card.thumbnail_url,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+            )
+        except Exception as exc:  # noqa: BLE001 - one unreachable admin must not block others
+            errors.append(exc)
+            # Без этого лога недоступный админ молча не получает карточки,
+            # и выглядит так, будто бот ничего не присылал.
+            log.warning(
+                "candidate_card_delivery_failed",
+                extra={
+                    "event": "candidate_card_delivery_failed",
+                    "stage": "moderation",
+                    "clip_id": card.clip_id,
+                    "chat_id": chat_id,
+                    "error": str(exc),
+                },
+            )
+            continue
+        delivered.append((chat_id, message.message_id))
+    if not delivered:
+        if errors:
+            raise errors[-1]
+        raise RuntimeError(f"Candidate {card.clip_id} could not be delivered to any admin")
+
+    # Reference the chat that actually received the card: expiry edits/deletes it.
+    registered = await repository.mark_sent_to_admin(
+        card.clip_id,
+        chat_id=delivered[0][0],
+        message_id=delivered[0][1],
+        caption=caption,
+    )
+    if not registered:
+        raise CandidateAlreadySent(f"Candidate {card.clip_id} is no longer new")
+    return delivered[0][1]
+
+
 async def send_candidate(
     bot: Bot,
     chat_id: int,
     card: CandidateCard,
     repository: ClipRepository,
 ) -> int:
-    if await repository.get_status(card.clip_id) != ClipStatus.NEW:
-        raise CandidateAlreadySent(f"Candidate {card.clip_id} is not new")
-
-    caption = format_card(card)
-    message = await bot.send_photo(
-        chat_id=chat_id,
-        photo=card.thumbnail_url,
-        caption=caption,
-        parse_mode="HTML",
-        reply_markup=build_keyboard(card.clip_id, clip_url=card.clip_url),
-    )
-    registered = await repository.mark_sent_to_admin(
-        card.clip_id,
-        chat_id=chat_id,
-        message_id=message.message_id,
-        caption=caption,
-    )
-    if not registered:
-        raise CandidateAlreadySent(f"Candidate {card.clip_id} is no longer new")
-    return message.message_id
+    """Backward-compatible single-admin wrapper."""
+    return await send_candidate_to_admins(bot, [chat_id], card, repository)
 
 
 class ReviewAction(str, Enum):
