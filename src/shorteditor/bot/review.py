@@ -23,6 +23,7 @@ class ReviewOutcome(str, Enum):
     NOT_FOUND = "not_found"
     INVALID_STATE = "invalid_state"
     PUBLISH_FAILED = "publish_failed"
+    NOT_OWNER = "not_owner"
 
 
 def effective_mode(options: RenderOptions | None, config: SubtitlesConfig) -> str:
@@ -134,15 +135,19 @@ async def publish_clip(
     *,
     comment: str | None = None,
     publisher: ClipPublisher | None = None,
+    actor_id: int | None = None,
 ) -> ReviewOutcome:
     """«Опубликовать»: store the render, then close moderation #2.
 
     Without a publisher the status still becomes `published` for backward
     compatibility with existing tests; production wiring always passes one.
     """
-    status = await repository.get_status(clip_id)
-    if status is None:
+    clip = await repository.get_clip(clip_id)
+    if clip is None:
         return ReviewOutcome.NOT_FOUND
+    if actor_id is not None and clip.owner_id is not None and clip.owner_id != actor_id:
+        return ReviewOutcome.NOT_OWNER
+    status = clip.status
     if status is ClipStatus.PUBLISHED:
         return ReviewOutcome.ALREADY_PROCESSED
     if status is not ClipStatus.SENT_FOR_REVIEW:
@@ -201,14 +206,18 @@ async def reject_clip(
     *,
     comment: str | None = None,
     cleaner: ClipCleaner | None = None,
+    actor_id: int | None = None,
 ) -> ReviewOutcome:
     """«Отказ»: reject this clip only, then drop its TEMP directories.
 
     The channel is never blacklisted in v1 (SPEC §3.7).
     """
-    status = await repository.get_status(clip_id)
-    if status is None:
+    clip = await repository.get_clip(clip_id)
+    if clip is None:
         return ReviewOutcome.NOT_FOUND
+    if actor_id is not None and clip.owner_id is not None and clip.owner_id != actor_id:
+        return ReviewOutcome.NOT_OWNER
+    status = clip.status
     if status is ClipStatus.REJECTED:
         return ReviewOutcome.ALREADY_PROCESSED
     if status is not ClipStatus.SENT_FOR_REVIEW:
@@ -231,11 +240,15 @@ async def request_revision(
     clip_id: str,
     *,
     comment: str | None = None,
+    actor_id: int | None = None,
 ) -> ReviewOutcome:
     """«Перерендерить»: queue `rendering` with the saved overrides, no new ASR."""
-    status = await repository.get_status(clip_id)
-    if status is None:
+    clip = await repository.get_clip(clip_id)
+    if clip is None:
         return ReviewOutcome.NOT_FOUND
+    if actor_id is not None and clip.owner_id is not None and clip.owner_id != actor_id:
+        return ReviewOutcome.NOT_OWNER
+    status = clip.status
     if status is ClipStatus.RENDERING:
         return ReviewOutcome.ALREADY_PROCESSED
     if status is not ClipStatus.SENT_FOR_REVIEW:

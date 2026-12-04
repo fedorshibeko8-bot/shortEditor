@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import Enum
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,54 @@ class ExpiredCandidate:
     caption: str | None
 
 
+class ClaimStatus(str, Enum):
+    """Result of an admin trying to take a moderation card."""
+
+    TAKEN = "taken"
+    BUSY = "busy"
+    ALREADY_TAKEN = "already_taken"
+    NOT_AVAILABLE = "not_available"
+    NOT_FOUND = "not_found"
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    status: ClaimStatus
+    clip_id: str
+    owner_id: int | None = None
+    owner_name: str | None = None
+    title: str | None = None
+
+
+@dataclass(frozen=True)
+class ClaimedClip:
+    """A clip whose claim expired and is free again."""
+
+    clip_id: str
+    status: ClipStatus
+    owner_id: int | None
+    owner_name: str | None
+    title: str | None
+
+
+@dataclass(frozen=True)
+class CardRef:
+    """A delivered copy of a moderation card."""
+
+    chat_id: int
+    message_id: int
+    caption: str | None
+    stage: str
+
+
+@dataclass(frozen=True)
+class DecisionResult:
+    """Outcome of an owner-only moderation decision."""
+
+    outcome: str
+    owner_name: str | None = None
+
+
 @dataclass(frozen=True)
 class ClipRecord:
     clip_id: str
@@ -44,6 +94,9 @@ class ClipRecord:
     duration_sec: float | None
     title: str | None
     channel_login: str | None
+    owner_id: int | None = None
+    owner_name: str | None = None
+    claim_deadline: str | None = None
 
 
 @dataclass(frozen=True)
@@ -209,7 +262,8 @@ class ClipRepository:
         async with aiosqlite.connect(self.database_path) as db:
             cursor = await db.execute(
                 """
-                SELECT clip_id, status, clip_url, duration_sec, title, channel_login
+                SELECT clip_id, status, clip_url, duration_sec, title, channel_login,
+                       owner_id, owner_name, claim_deadline
                 FROM clips
                 WHERE clip_id = ?
                 """,
@@ -225,6 +279,9 @@ class ClipRepository:
             duration_sec=row[3],
             title=row[4],
             channel_login=row[5],
+            owner_id=row[6],
+            owner_name=row[7],
+            claim_deadline=row[8],
         )
 
     async def save_transcript(self, clip_id: str, payload: str) -> bool:
@@ -292,6 +349,7 @@ class ClipRepository:
                 UPDATE clips
                 SET status = ?,
                     rejection_reason = CASE WHEN ? IS NULL THEN rejection_reason ELSE ? END,
+                    claim_deadline = NULL,
                     sent_to_admin_at = CASE
                         WHEN ? = 'sent_to_admin' AND sent_to_admin_at IS NULL
                         THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -385,6 +443,454 @@ class ClipRepository:
             await db.commit()
             return True
 
+    async def record_cards(
+        self,
+        clip_id: str,
+        stage: str,
+        cards: Iterable[tuple[int, int, str | None]],
+    ) -> None:
+        """Remember every delivered copy so later updates reach all admins."""
+        rows = [
+            (clip_id, stage, chat_id, message_id, caption)
+            for chat_id, message_id, caption in cards
+        ]
+        if not rows:
+            return
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.executemany(
+                """
+                INSERT INTO clip_cards(clip_id, stage, chat_id, message_id, caption)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(clip_id, stage, chat_id) DO UPDATE SET
+                    message_id = excluded.message_id,
+                    caption = excluded.caption
+                """,
+                rows,
+            )
+            await db.commit()
+
+    async def card_refs(
+        self, clip_id: str, stage: str | None = None
+    ) -> list[CardRef]:
+        async with aiosqlite.connect(self.database_path) as db:
+            if stage is None:
+                cursor = await db.execute(
+                    """
+                    SELECT chat_id, message_id, caption, stage
+                    FROM clip_cards
+                    WHERE clip_id = ?
+                    ORDER BY created_at, chat_id
+                    """,
+                    (clip_id,),
+                )
+            else:
+                cursor = await db.execute(
+                    """
+                    SELECT chat_id, message_id, caption, stage
+                    FROM clip_cards
+                    WHERE clip_id = ? AND stage = ?
+                    ORDER BY created_at, chat_id
+                    """,
+                    (clip_id, stage),
+                )
+            rows = await cursor.fetchall()
+        return [
+            CardRef(
+                chat_id=int(row[0]),
+                message_id=int(row[1]),
+                caption=row[2],
+                stage=str(row[3]),
+            )
+            for row in rows
+        ]
+
+    async def claim_clip(
+        self,
+        clip_id: str,
+        admin_id: int,
+        admin_name: str,
+        *,
+        ttl_minutes: int,
+    ) -> ClaimResult:
+        """Atomically make ``admin_id`` the owner of a moderation card.
+
+        Only the first admin wins: the partial unique index
+        ``idx_clips_active_owner`` rejects a second active claim by the same
+        admin, and the status check rejects a card that is already processed.
+        """
+        if ttl_minutes < 1:
+            raise ValueError("ttl_minutes must be at least 1")
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            # Просроченный claim этого админа не должен блокировать новый:
+            # фоновый скан может ещё не успеть его снять.
+            await db.execute(
+                """
+                UPDATE clips
+                SET owner_id = NULL,
+                    owner_name = NULL,
+                    admin_claimed_at = NULL,
+                    claim_deadline = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE owner_id = ?
+                  AND claim_deadline IS NOT NULL
+                  AND claim_deadline <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                """,
+                (admin_id,),
+            )
+            cursor = await db.execute(
+                """
+                SELECT status, owner_id, owner_name, title,
+                       claim_deadline IS NOT NULL
+                       AND claim_deadline > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                       AS active
+                FROM clips
+                WHERE clip_id = ?
+                """,
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                await db.rollback()
+                return ClaimResult(ClaimStatus.NOT_FOUND, clip_id)
+            status = ClipStatus(row[0])
+            owner_id = row[1]
+            owner_name = row[2]
+            title = row[3]
+            active = bool(row[4])
+            if status is not ClipStatus.SENT_TO_ADMIN:
+                await db.rollback()
+                return ClaimResult(
+                    ClaimStatus.NOT_AVAILABLE,
+                    clip_id,
+                    owner_id=owner_id,
+                    owner_name=owner_name,
+                    title=title,
+                )
+            if active and owner_id is not None and int(owner_id) != admin_id:
+                await db.rollback()
+                return ClaimResult(
+                    ClaimStatus.ALREADY_TAKEN,
+                    clip_id,
+                    owner_id=int(owner_id),
+                    owner_name=owner_name,
+                    title=title,
+                )
+            busy_cursor = await db.execute(
+                """
+                SELECT title FROM clips
+                WHERE owner_id = ?
+                  AND clip_id <> ?
+                  AND claim_deadline IS NOT NULL
+                  AND claim_deadline > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                LIMIT 1
+                """,
+                (admin_id, clip_id),
+            )
+            busy_row = await busy_cursor.fetchone()
+            if busy_row is not None:
+                await db.rollback()
+                return ClaimResult(
+                    ClaimStatus.BUSY,
+                    clip_id,
+                    owner_id=admin_id,
+                    owner_name=admin_name,
+                    title=busy_row[0],
+                )
+            try:
+                await db.execute(
+                    """
+                    UPDATE clips
+                    SET owner_id = ?,
+                        owner_name = ?,
+                        admin_claimed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                        claim_deadline = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?),
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE clip_id = ?
+                    """,
+                    (admin_id, admin_name, f"+{ttl_minutes} minutes", clip_id),
+                )
+            except sqlite3.IntegrityError:
+                await db.rollback()
+                busy = await self.find_active_claim(admin_id)
+                return ClaimResult(
+                    ClaimStatus.BUSY,
+                    clip_id,
+                    owner_id=admin_id,
+                    owner_name=admin_name,
+                    title=busy.title if busy is not None else None,
+                )
+            await db.execute(
+                """
+                INSERT INTO events(clip_id, status, stage, event_type, payload_json)
+                VALUES (?, ?, ?, 'admin_claim', ?)
+                """,
+                (
+                    clip_id,
+                    status.value,
+                    "moderation",
+                    json.dumps({"admin_id": admin_id, "admin_name": admin_name}),
+                ),
+            )
+            await db.commit()
+        return ClaimResult(
+            ClaimStatus.TAKEN,
+            clip_id,
+            owner_id=admin_id,
+            owner_name=admin_name,
+            title=title,
+        )
+
+    async def touch_claim(
+        self, clip_id: str, admin_id: int, *, ttl_minutes: int
+    ) -> bool:
+        """Extend the claim after an owner action; ``False`` means not the owner."""
+        if ttl_minutes < 1:
+            raise ValueError("ttl_minutes must be at least 1")
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                """
+                UPDATE clips
+                SET claim_deadline = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?),
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE clip_id = ?
+                  AND owner_id = ?
+                  AND claim_deadline IS NOT NULL
+                """,
+                (f"+{ttl_minutes} minutes", clip_id, admin_id),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def release_admin_claim(self, clip_id: str) -> bool:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                """
+                UPDATE clips
+                SET owner_id = NULL,
+                    owner_name = NULL,
+                    admin_claimed_at = NULL,
+                    claim_deadline = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE clip_id = ?
+                """,
+                (clip_id,),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def expire_admin_claims(self, *, limit: int = 50) -> list[ClaimedClip]:
+        """Free cards whose owner did not act within the claim timeout."""
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        expired: list[ClaimedClip] = []
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                """
+                SELECT clip_id, status, owner_id, owner_name, title
+                FROM clips
+                WHERE claim_deadline IS NOT NULL
+                  AND claim_deadline <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                  AND status = ?
+                ORDER BY claim_deadline
+                LIMIT ?
+                """,
+                (
+                    ClipStatus.SENT_TO_ADMIN.value,
+                    limit,
+                ),
+            )
+            rows = await cursor.fetchall()
+            for clip_id, status, owner_id, owner_name, title in rows:
+                await db.execute(
+                    """
+                    UPDATE clips
+                    SET owner_id = NULL,
+                        owner_name = NULL,
+                        admin_claimed_at = NULL,
+                        claim_deadline = NULL,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    WHERE clip_id = ?
+                    """,
+                    (clip_id,),
+                )
+                await db.execute(
+                    """
+                    INSERT INTO events(clip_id, status, stage, event_type, payload_json)
+                    VALUES (?, ?, 'moderation', 'admin_claim_expired', ?)
+                    """,
+                    (
+                        clip_id,
+                        status,
+                        json.dumps(
+                            {"admin_id": owner_id, "admin_name": owner_name}
+                        ),
+                    ),
+                )
+                expired.append(
+                    ClaimedClip(
+                        clip_id=str(clip_id),
+                        status=ClipStatus(status),
+                        owner_id=owner_id,
+                        owner_name=owner_name,
+                        title=title,
+                    )
+                )
+            await db.commit()
+        return expired
+
+    async def find_active_claim(self, admin_id: int) -> ClipRecord | None:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                """
+                SELECT clip_id, status, clip_url, duration_sec, title, channel_login,
+                       owner_id, owner_name, claim_deadline
+                FROM clips
+                WHERE owner_id = ?
+                  AND claim_deadline IS NOT NULL
+                  AND claim_deadline > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                LIMIT 1
+                """,
+                (admin_id,),
+            )
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return ClipRecord(
+            clip_id=str(row[0]),
+            status=ClipStatus(row[1]),
+            clip_url=row[2],
+            duration_sec=row[3],
+            title=row[4],
+            channel_login=row[5],
+            owner_id=row[6],
+            owner_name=row[7],
+            claim_deadline=row[8],
+        )
+
+    async def busy_admin_ids(self, admin_ids: Iterable[int]) -> set[int]:
+        ids = tuple(int(value) for value in admin_ids)
+        if not ids:
+            return set()
+        placeholders = ", ".join("?" for _ in ids)
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                f"""
+                SELECT DISTINCT owner_id
+                FROM clips
+                WHERE owner_id IN ({placeholders})
+                  AND claim_deadline IS NOT NULL
+                  AND claim_deadline > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                """,
+                ids,
+            )
+            rows = await cursor.fetchall()
+        return {int(row[0]) for row in rows if row[0] is not None}
+
+    async def is_owner(self, clip_id: str, admin_id: int) -> bool:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                """
+                SELECT 1 FROM clips
+                WHERE clip_id = ?
+                  AND owner_id = ?
+                  AND status IN (?, ?)
+                """,
+                (
+                    clip_id,
+                    admin_id,
+                    ClipStatus.SENT_TO_ADMIN.value,
+                    ClipStatus.SENT_FOR_REVIEW.value,
+                ),
+            )
+            row = await cursor.fetchone()
+        return row is not None
+
+    async def decide_clip(
+        self,
+        clip_id: str,
+        target: ClipStatus | str,
+        *,
+        actor_id: int,
+        actor_name: str,
+        rejection_reason: str | None = None,
+    ) -> DecisionResult:
+        """Owner-only approve/reject, atomically with clearing the claim."""
+        target_status = ClipStatus(target)
+        if target_status not in {ClipStatus.APPROVED, ClipStatus.REJECTED}:
+            raise ValueError(f"unsupported decision target: {target_status.value}")
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                """
+                SELECT status, owner_id, owner_name
+                FROM clips
+                WHERE clip_id = ?
+                """,
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                await db.rollback()
+                return DecisionResult("not_found")
+            current = ClipStatus(row[0])
+            owner_id = row[1]
+            owner_name = row[2]
+            if current is target_status:
+                await db.rollback()
+                return DecisionResult("already", owner_name=owner_name)
+            if current is not ClipStatus.SENT_TO_ADMIN:
+                await db.rollback()
+                return DecisionResult("invalid", owner_name=owner_name)
+            if owner_id is not None and int(owner_id) != actor_id:
+                await db.rollback()
+                return DecisionResult("not_owner", owner_name=owner_name)
+
+            assert_transition(current, target_status)
+            await db.execute(
+                """
+                UPDATE clips
+                SET status = ?,
+                    owner_id = ?,
+                    owner_name = ?,
+                    rejection_reason = CASE WHEN ? IS NULL THEN rejection_reason ELSE ? END,
+                    admin_claimed_at = NULL,
+                    claim_deadline = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE clip_id = ?
+                """,
+                (
+                    target_status.value,
+                    actor_id,
+                    actor_name,
+                    rejection_reason,
+                    rejection_reason,
+                    clip_id,
+                ),
+            )
+            await db.execute(
+                """
+                INSERT INTO events(clip_id, status, stage, event_type, payload_json)
+                VALUES (?, ?, ?, 'status_transition', ?)
+                """,
+                (
+                    clip_id,
+                    target_status.value,
+                    target_status.value,
+                    json.dumps(
+                        {
+                            "from": current.value,
+                            "to": target_status.value,
+                            "actor_id": actor_id,
+                            "actor_name": actor_name,
+                        }
+                    ),
+                ),
+            )
+            await db.commit()
+        return DecisionResult("applied", owner_name=actor_name)
+
     async def expire_candidates(
         self,
         ttl_hours: int,
@@ -422,6 +928,10 @@ class ClipRepository:
                     UPDATE clips
                     SET status = ?,
                         rejection_reason = 'expired',
+                        owner_id = NULL,
+                        owner_name = NULL,
+                        admin_claimed_at = NULL,
+                        claim_deadline = NULL,
                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                     WHERE clip_id = ? AND status = ?
                     """,
@@ -797,6 +1307,7 @@ class ClipRepository:
                 UPDATE clips
                 SET status = ?,
                     rejection_reason = CASE WHEN ? IS NULL THEN rejection_reason ELSE ? END,
+                    claim_deadline = NULL,
                     storage_chat_id = COALESCE(?, storage_chat_id),
                     storage_message_id = COALESCE(?, storage_message_id),
                     storage_file_id = COALESCE(?, storage_file_id),
@@ -902,7 +1413,7 @@ class ClipRepository:
             await db.execute(
                 """
                 UPDATE clips
-                SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                SET status = ?, claim_deadline = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE clip_id = ?
                 """,
                 (ClipStatus.RENDERING.value, clip_id),

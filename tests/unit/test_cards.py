@@ -213,7 +213,7 @@ async def test_send_candidate_sends_card_then_marks_sent(tmp_path) -> None:
     keyboard = bot.calls[0]["reply_markup"]
     assert [
         button.callback_data for button in keyboard.inline_keyboard[0]
-    ] == ["clip:approve:clip-1", "clip:reject:clip-1"]
+    ] == ["take:clip-1"]
     assert keyboard.inline_keyboard[1][0].url == "https://clips.twitch.tv/clip-1"
     assert await repository.get_status("clip-1") == ClipStatus.SENT_TO_ADMIN
     async with aiosqlite.connect(database_path) as db:

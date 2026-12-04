@@ -143,6 +143,10 @@ class ParserConfig(BaseModel):
     max_candidates_per_poll: int = 20
     candidate_ttl_hours: int = Field(default=24, ge=1, le=168)
     candidate_ttl_scan_minutes: int = Field(default=10, ge=1)
+    # Сколько админ может держать карточку без действий, прежде чем она
+    # вернётся в общую очередь.
+    claim_timeout_minutes: int = Field(default=10, ge=1, le=120)
+    claim_scan_minutes: int = Field(default=1, ge=1)
     # Клипы старше окна поиска больше не могут попасть в выдачу, поэтому
     # journal-записи и события можно удалять, не ломая дедупликацию.
     journal_retention_days: int = Field(default=7, ge=1)

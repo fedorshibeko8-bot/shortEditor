@@ -40,7 +40,7 @@ async def test_idempotent_migration_creates_tables_and_ttl_index(tmp_path: Path)
     assert "sent_to_admin_at" in clip_columns
     assert {"card_chat_id", "card_message_id", "card_caption"} <= clip_columns
     assert "idx_clips_status_sent_at" in indexes
-    assert migrations == [1, 2, 3, 4, 5]
+    assert migrations == [1, 2, 3, 4, 5, 6]
 
 
 @pytest.mark.asyncio

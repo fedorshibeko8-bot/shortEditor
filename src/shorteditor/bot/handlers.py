@@ -12,23 +12,29 @@ from aiogram.exceptions import AiogramError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from shorteditor import __version__
 from shorteditor.bot import review
 from shorteditor.bot.cards import (
     Decision,
     ReviewAction,
+    build_keyboard,
     build_revision_keyboard,
     parse_callback,
     parse_review_callback,
+    parse_take_callback,
 )
 from shorteditor.bot.filters import filters_command_response
 from shorteditor.core.config import ConfigManager, SubtitlesConfig
 from shorteditor.core.statuses import ClipStatus, InvalidStatusTransitionError
 from shorteditor.pipeline.cleanup import ClipCleaner
 from shorteditor.pipeline.text import TextOverrideError
-from shorteditor.storage.repository import ClipRepository, RenderOptions
+from shorteditor.storage.repository import (
+    ClaimStatus,
+    ClipRepository,
+    RenderOptions,
+)
 from shorteditor.storage.telegram_publisher import ClipPublisher
 
 logger = logging.getLogger(__name__)
@@ -46,23 +52,56 @@ class DecisionOutcome(str, Enum):
     ALREADY_PROCESSED = "already_processed"
     NOT_FOUND = "not_found"
     INVALID_TRANSITION = "invalid_transition"
+    NOT_OWNER = "not_owner"
+
+
+def _admin_name(user: object) -> str:
+    first = getattr(user, "first_name", None) or ""
+    last = getattr(user, "last_name", None) or ""
+    name = f"{first} {last}".strip()
+    if name:
+        return name
+    username = getattr(user, "username", None)
+    if username:
+        return f"@{username}"
+    return f"ID {getattr(user, 'id', '?')}"
 
 
 async def apply_decision(
     repository: ClipRepository,
     clip_id: str,
     decision: Decision,
+    *,
+    actor_id: int | None = None,
+    actor_name: str | None = None,
 ) -> DecisionOutcome:
     """Apply a moderation decision only while the card is awaiting review.
 
-    A decision is accepted only from ``sent_to_admin``; a repeated click on the
-    same decision is idempotent, while any other status means the card is stale.
+    With ``actor_id`` the decision is owner-only: a second admin who presses a
+    stale card gets ``NOT_OWNER`` instead of silently changing the clip. Without
+    an actor the legacy behaviour is kept for demo/tests.
     """
     target = (
         ClipStatus.APPROVED
         if decision is Decision.APPROVE
         else ClipStatus.REJECTED
     )
+    if actor_id is not None:
+        result = await repository.decide_clip(
+            clip_id,
+            target,
+            actor_id=actor_id,
+            actor_name=actor_name or str(actor_id),
+            rejection_reason="admin" if target is ClipStatus.REJECTED else None,
+        )
+        return {
+            "applied": DecisionOutcome.APPLIED,
+            "already": DecisionOutcome.ALREADY_PROCESSED,
+            "invalid": DecisionOutcome.INVALID_TRANSITION,
+            "not_owner": DecisionOutcome.NOT_OWNER,
+            "not_found": DecisionOutcome.NOT_FOUND,
+        }[result.outcome]
+
     status = await repository.get_status(clip_id)
     if status is None:
         return DecisionOutcome.NOT_FOUND
@@ -113,6 +152,7 @@ def create_handlers(
     subtitles_config: SubtitlesConfig | None = None,
     cleaner: ClipCleaner | None = None,
     publisher: ClipPublisher | None = None,
+    claim_minutes: int = 10,
 ) -> Router:
     router = Router(name="bot")
     clip_repository = repository or ClipRepository(database_path)
@@ -162,30 +202,110 @@ def create_handlers(
             query.from_user.id, text, parse_mode="HTML", reply_markup=markup
         )
 
+    async def _update_cards(
+        bot: object,
+        clip_id: str,
+        stage: str,
+        suffix: str,
+        *,
+        owner_chat_id: int | None = None,
+        owner_markup: InlineKeyboardMarkup | None = None,
+        fallback: Message | None = None,
+    ) -> None:
+        """Edit every delivered copy so no stale buttons stay actionable."""
+        empty = InlineKeyboardMarkup(inline_keyboard=[])
+        edited: set[tuple[int, int]] = set()
+        for ref in await clip_repository.card_refs(clip_id, stage):
+            markup = (
+                owner_markup
+                if owner_chat_id is not None and ref.chat_id == owner_chat_id
+                else empty
+            )
+            try:
+                if ref.caption is not None:
+                    await bot.edit_message_caption(
+                        chat_id=ref.chat_id,
+                        message_id=ref.message_id,
+                        caption=f"{ref.caption}\n\n{suffix}",
+                        parse_mode="HTML",
+                        reply_markup=markup,
+                    )
+                else:
+                    await bot.edit_message_reply_markup(
+                        chat_id=ref.chat_id,
+                        message_id=ref.message_id,
+                        reply_markup=markup,
+                    )
+                edited.add((ref.chat_id, ref.message_id))
+            except AiogramError:
+                logger.exception(
+                    "moderation_card_edit_failed",
+                    extra={
+                        "event": "moderation_card_edit_failed",
+                        "stage": stage,
+                        "clip_id": clip_id,
+                        "chat_id": ref.chat_id,
+                    },
+                )
+        if fallback is None or fallback.chat is None:
+            return
+        key = (fallback.chat.id, fallback.message_id)
+        if key in edited:
+            return
+        markup = (
+            owner_markup
+            if owner_chat_id is not None and fallback.chat.id == owner_chat_id
+            else empty
+        )
+        try:
+            if fallback.caption is not None:
+                await fallback.edit_caption(
+                    caption=f"{fallback.caption}\n\n{suffix}",
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                )
+            else:
+                await fallback.edit_reply_markup(reply_markup=markup)
+        except AiogramError:
+            logger.exception(
+                "moderation_card_edit_failed",
+                extra={
+                    "event": "moderation_card_edit_failed",
+                    "stage": stage,
+                    "clip_id": clip_id,
+                    "chat_id": fallback.chat.id,
+                },
+            )
+
     async def _finish_review(
         query: CallbackQuery,
+        clip_id: str,
         outcome: review.ReviewOutcome,
         applied_text: str,
         already_text: str,
+        *,
+        suffix: str,
     ) -> None:
         if outcome in {review.ReviewOutcome.APPLIED, review.ReviewOutcome.ALREADY_PROCESSED}:
-            if isinstance(query.message, Message):
-                try:
-                    await query.message.edit_reply_markup(reply_markup=None)
-                except AiogramError:
-                    logger.exception(
-                        "review_keyboard_removal_failed",
-                        extra={
-                            "event": "review_keyboard_removal_failed",
-                            "stage": "review",
-                        },
-                    )
+            await _update_cards(
+                query.bot,
+                clip_id,
+                "review",
+                suffix,
+                fallback=query.message if isinstance(query.message, Message) else None,
+            )
             text = (
                 already_text
                 if outcome is review.ReviewOutcome.ALREADY_PROCESSED
                 else applied_text
             )
             await query.answer(text)
+            return
+        if outcome is review.ReviewOutcome.NOT_OWNER:
+            await query.answer(
+                "Клип уже у другого админа — попросите его завершить.",
+                show_alert=True,
+            )
             return
         text = (
             "Клип не найден"
@@ -223,6 +343,65 @@ def create_handlers(
             parse_mode="HTML",
         )
 
+    @router.callback_query(F.data.startswith("take:") | F.data.startswith("t:"))
+    async def take_handler(query: CallbackQuery) -> None:
+        clip_id = parse_take_callback(query.data or "")
+        if clip_id is None:
+            await query.answer("Кнопка устарела, попробуйте новую.", show_alert=True)
+            return
+        user = query.from_user
+        if user is None:
+            await query.answer("Не удалось определить пользователя.", show_alert=True)
+            return
+
+        name = _admin_name(user)
+        result = await clip_repository.claim_clip(
+            clip_id,
+            user.id,
+            name,
+            ttl_minutes=claim_minutes,
+        )
+        if result.status is ClaimStatus.TAKEN:
+            clip = await clip_repository.get_clip(clip_id)
+            markup = build_keyboard(
+                clip_id, clip_url=clip.clip_url if clip is not None else None
+            )
+            await _update_cards(
+                query.bot,
+                clip_id,
+                "candidate",
+                f"👤 Взял: {name}",
+                owner_chat_id=user.id,
+                owner_markup=markup,
+                fallback=query.message if isinstance(query.message, Message) else None,
+            )
+            logger.info(
+                "clip_claimed",
+                extra={
+                    "event": "clip_claimed",
+                    "stage": "moderation",
+                    "clip_id": clip_id,
+                    "admin_id": user.id,
+                },
+            )
+            await query.answer(
+                f"Клип ваш. Время на решение — {claim_minutes} мин."
+            )
+            return
+
+        if result.status is ClaimStatus.BUSY:
+            title = f" «{result.title}»" if result.title else ""
+            await query.answer(
+                f"У вас уже есть активный клип{title}. Сначала завершите его.",
+                show_alert=True,
+            )
+            return
+        if result.status is ClaimStatus.ALREADY_TAKEN:
+            owner = result.owner_name or "другой админ"
+            await query.answer(f"Клип уже взял {owner}.", show_alert=True)
+            return
+        await query.answer("Клип уже обработан или недоступен.", show_alert=True)
+
     @router.callback_query(
         F.data.startswith("clip:")
         | F.data.startswith("a:")
@@ -235,6 +414,8 @@ def create_handlers(
             return
 
         decision, clip_id = parsed
+        user = query.from_user
+        name = _admin_name(user) if user is not None else "админ"
         logger.info(
             "clip_moderation_decision",
             extra={
@@ -242,26 +423,38 @@ def create_handlers(
                 "stage": "moderation",
                 "clip_id": clip_id,
                 "action": decision.value,
+                "admin_id": user.id if user is not None else None,
             },
         )
-        outcome = await apply_decision(clip_repository, clip_id, decision)
+        outcome = await apply_decision(
+            clip_repository,
+            clip_id,
+            decision,
+            actor_id=user.id if user is not None else None,
+            actor_name=name,
+        )
         if outcome in {
             DecisionOutcome.APPLIED,
             DecisionOutcome.ALREADY_PROCESSED,
         }:
-            if isinstance(query.message, Message):
-                try:
-                    await query.message.edit_reply_markup(reply_markup=None)
-                except AiogramError:
-                    logger.exception(
-                        "clip_moderation_keyboard_removal_failed",
-                        extra={
-                            "event": "clip_moderation_keyboard_removal_failed",
-                            "stage": "moderation",
-                            "clip_id": clip_id,
-                            "action": decision.value,
-                        },
+            mark = "✅ Одобрил" if decision is Decision.APPROVE else "❌ Отклонил"
+            owner = name
+            if outcome is DecisionOutcome.ALREADY_PROCESSED:
+                current = await clip_repository.get_clip(clip_id)
+                if current is not None:
+                    owner = current.owner_name or name
+                    mark = (
+                        "✅ Одобрил"
+                        if current.status is ClipStatus.APPROVED
+                        else "❌ Отклонил"
                     )
+            await _update_cards(
+                query.bot,
+                clip_id,
+                "candidate",
+                f"{mark}: {owner}",
+                fallback=query.message if isinstance(query.message, Message) else None,
+            )
             text = (
                 "Уже обработано"
                 if outcome is DecisionOutcome.ALREADY_PROCESSED
@@ -270,6 +463,15 @@ def create_handlers(
                 else "Отклонено"
             )
             await query.answer(text)
+            return
+
+        if outcome is DecisionOutcome.NOT_OWNER:
+            current = await clip_repository.get_clip(clip_id)
+            owner = (current.owner_name if current is not None else None) or "другой админ"
+            await query.answer(
+                f"Клип уже взял {owner}. Попросите его завершить.",
+                show_alert=True,
+            )
             return
 
         text = (
@@ -287,6 +489,8 @@ def create_handlers(
             return
 
         action, clip_id = parsed
+        user = query.from_user
+        name = _admin_name(user) if user is not None else "админ"
         logger.info(
             "clip_review_action",
             extra={
@@ -294,12 +498,30 @@ def create_handlers(
                 "stage": "review",
                 "clip_id": clip_id,
                 "action": action.value,
+                "admin_id": user.id if user is not None else None,
             },
         )
 
+        if action is not ReviewAction.CANCEL:
+            current = await clip_repository.get_clip(clip_id)
+            if (
+                current is not None
+                and current.owner_id is not None
+                and (user is None or current.owner_id != user.id)
+            ):
+                owner = current.owner_name or "другой админ"
+                await query.answer(
+                    f"Клип на проверке у {owner}. Попросите его завершить.",
+                    show_alert=True,
+                )
+                return
+
         if action is ReviewAction.PUBLISH:
             outcome = await review.publish_clip(
-                clip_repository, clip_id, publisher=publisher
+                clip_repository,
+                clip_id,
+                publisher=publisher,
+                actor_id=user.id if user is not None else None,
             )
             if outcome is review.ReviewOutcome.PUBLISH_FAILED:
                 await query.answer(
@@ -307,7 +529,14 @@ def create_handlers(
                     show_alert=True,
                 )
                 return
-            await _finish_review(query, outcome, "Опубликовано", "Уже опубликовано")
+            await _finish_review(
+                query,
+                clip_id,
+                outcome,
+                "Опубликовано",
+                "Уже опубликовано",
+                suffix=f"✅ Опубликовал: {name}",
+            )
             return
 
         if action is ReviewAction.REJECT:
@@ -316,8 +545,16 @@ def create_handlers(
                 clip_id,
                 comment="rejected_at_review",
                 cleaner=cleaner,
+                actor_id=user.id if user is not None else None,
             )
-            await _finish_review(query, outcome, "Отклонено", "Уже отклонено")
+            await _finish_review(
+                query,
+                clip_id,
+                outcome,
+                "Отклонено",
+                "Уже отклонено",
+                suffix=f"❌ Отклонил: {name}",
+            )
             return
 
         if action is ReviewAction.REVISE:
@@ -367,10 +604,18 @@ def create_handlers(
 
         if action is ReviewAction.APPLY:
             outcome = await review.request_revision(
-                clip_repository, clip_id, comment="revision_requested"
+                clip_repository,
+                clip_id,
+                comment="revision_requested",
+                actor_id=user.id if user is not None else None,
             )
             await _finish_review(
-                query, outcome, "Отправлено на перерендер", "Уже в рендере"
+                query,
+                clip_id,
+                outcome,
+                "Отправлено на перерендер",
+                "Уже в рендере",
+                suffix=f"✏️ Отправил на переделку: {name}",
             )
             return
 

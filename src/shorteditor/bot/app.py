@@ -17,7 +17,7 @@ from aiogram.types import BotCommand
 from pydantic import ValidationError
 
 from shorteditor.bot.admin_health import AdminReachability
-from shorteditor.bot.expiry import cleanup_journal, expire_candidates
+from shorteditor.bot.expiry import cleanup_journal, expire_admin_claims, expire_candidates
 from shorteditor.bot.handlers import create_handlers
 from shorteditor.bot.middleware import AdminOnlyMiddleware
 from shorteditor.bot.notifications import TelegramNotifier, TelegramReviewNotifier
@@ -56,6 +56,7 @@ def _build_scheduler_jobs(
     poll_interval_minutes: int,
     digest_at: str,
     candidate_ttl_scan_minutes: int,
+    claim_scan_minutes: int,
     disk_check_minutes: int,
     tz: str,
 ) -> tuple[ScheduledJob, ...]:
@@ -63,6 +64,7 @@ def _build_scheduler_jobs(
         "parser_poll": IntervalSchedule(poll_interval_minutes * 60),
         "daily_digest": DailySchedule.from_string(digest_at, ZoneInfo(tz)),
         "candidate_ttl_scan": IntervalSchedule(candidate_ttl_scan_minutes * 60),
+        "claim_expiry_scan": IntervalSchedule(claim_scan_minutes * 60),
         "journal_cleanup": IntervalSchedule(candidate_ttl_scan_minutes * 60),
         "admin_health": IntervalSchedule(candidate_ttl_scan_minutes * 60),
         "disk_check": IntervalSchedule(disk_check_minutes * 60),
@@ -186,6 +188,7 @@ class BotApplication:
                 subtitles_config=config.subtitles,
                 cleaner=cleaner,
                 publisher=publisher,
+                claim_minutes=config.parser.claim_timeout_minutes,
             )
         )
         await self.bot.set_my_commands(
@@ -267,6 +270,13 @@ class BotApplication:
                 bot,
                 config.parser.candidate_ttl_hours,
             )
+        if "claim_expiry_scan" not in jobs:
+            jobs["claim_expiry_scan"] = partial(
+                expire_admin_claims,
+                repository,
+                bot,
+                admin_ids,
+            )
         if "admin_health" not in jobs:
             jobs["admin_health"] = partial(reachability.refresh, bot)
         if "journal_cleanup" not in jobs:
@@ -281,6 +291,7 @@ class BotApplication:
             poll_interval_minutes=config.parser.poll_interval_minutes,
             digest_at=config.notifications.daily_digest_at,
             candidate_ttl_scan_minutes=config.parser.candidate_ttl_scan_minutes,
+            claim_scan_minutes=config.parser.claim_scan_minutes,
             disk_check_minutes=config.notifications.disk_check_minutes,
             tz=settings.tz,
         )

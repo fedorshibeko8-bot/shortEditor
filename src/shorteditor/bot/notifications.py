@@ -88,29 +88,39 @@ class TelegramReviewNotifier:
         )
         keyboard = build_review_keyboard(clip_id)
         size_mb = path.stat().st_size / (1024 * 1024) if path.is_file() else 0
-        delivered = 0
+        owner_id = getattr(clip, "owner_id", None) if clip is not None else None
+        if owner_id is not None and owner_id in self.skip_ids:
+            # Владелец недоступен: карточка снова общая, иначе клип зависнет.
+            await self.repository.release_admin_claim(clip_id)
+            owner_id = None
+        targets = (
+            [owner_id]
+            if owner_id is not None
+            else [admin_id for admin_id in self.admin_ids if admin_id not in self.skip_ids]
+        )
+        delivered: list[tuple[int, int, str]] = []
         errors: list[Exception] = []
-        for admin_id in self.admin_ids:
-            if admin_id in self.skip_ids:
-                continue
+        for admin_id in targets:
             document = FSInputFile(path)
+            caption_text = caption
             try:
                 if size_mb > TELEGRAM_VIDEO_LIMIT_MB:
-                    await self.bot.send_document(
+                    caption_text = (
+                        f"{caption}\n⚠️ Файл больше {TELEGRAM_VIDEO_LIMIT_MB} МБ — "
+                        "отправлен документом."
+                    )
+                    message = await self.bot.send_document(
                         admin_id,
                         document,
-                        caption=(
-                            f"{caption}\n⚠️ Файл больше {TELEGRAM_VIDEO_LIMIT_MB} МБ — "
-                            "отправлен документом."
-                        ),
+                        caption=caption_text,
                         parse_mode="HTML",
                         reply_markup=keyboard,
                     )
                 else:
-                    await self.bot.send_video(
+                    message = await self.bot.send_video(
                         admin_id,
                         document,
-                        caption=caption,
+                        caption=caption_text,
                         parse_mode="HTML",
                         reply_markup=keyboard,
                         supports_streaming=True,
@@ -128,8 +138,11 @@ class TelegramReviewNotifier:
                     },
                 )
                 continue
-            delivered += 1
-        if delivered == 0:
+            delivered.append((admin_id, message.message_id, caption_text))
+        if not delivered:
             if errors:
                 raise errors[-1]
             raise RuntimeError(f"review for {clip_id} was not delivered to any admin")
+        record = getattr(self.repository, "record_cards", None)
+        if record is not None:
+            await record(clip_id, "review", delivered)
