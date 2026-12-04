@@ -122,6 +122,9 @@ class TelegramReviewNotifier:
                         caption=caption_text,
                         parse_mode="HTML",
                         reply_markup=keyboard,
+                        # Иначе Telegram сам определит тип и пришлёт видео,
+                        # хотя в подписи обещано «отправлен документом».
+                        disable_content_type_detection=True,
                     )
                 else:
                     message = await self.bot.send_video(

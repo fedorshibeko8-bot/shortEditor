@@ -84,14 +84,26 @@ async def prepare_clip(tmp_path: Path) -> tuple[ClipRepository, Path]:
 
 
 class FakeBot:
-    def __init__(self) -> None:
+    """Returns a document by default; `as_video` mimics Telegram's type detection."""
+
+    def __init__(self, *, as_video: bool = False) -> None:
         self.calls: list[object] = []
+        self.kwargs: list[dict[str, object]] = []
+        self.as_video = as_video
 
     async def send_document(self, chat_id: int, document: object, **kwargs: object):
         self.calls.append(chat_id)
+        self.kwargs.append(dict(kwargs))
+        if self.as_video:
+            return SimpleNamespace(
+                message_id=42,
+                document=None,
+                video=SimpleNamespace(file_id="FILE-42"),
+            )
         return SimpleNamespace(
             message_id=42,
             document=SimpleNamespace(file_id="FILE-42"),
+            video=None,
         )
 
 
@@ -106,6 +118,20 @@ async def test_publisher_sends_document_and_builds_publication(tmp_path) -> None
     assert publication.file_id == "FILE-42"
     assert publication.url == "https://t.me/c/1234567890/42"
     assert bot.calls == [-1001234567890]
+    # Иначе Telegram пришлёт `.mp4` как видео и `message.document` будет пустым.
+    assert bot.kwargs[0]["disable_content_type_detection"] is True
+
+
+@pytest.mark.asyncio
+async def test_publisher_accepts_video_when_telegram_detected_the_type(tmp_path) -> None:
+    """Регрессия: сервер вернул видео вместо документа — публикация не падает."""
+    repository, _ = await prepare_clip(tmp_path)
+    bot = FakeBot(as_video=True)
+    publisher = TelegramChannelPublisher(bot, -1001234567890, repository)  # type: ignore[arg-type]
+
+    publication = await publisher.publish("clip-1")
+
+    assert publication.file_id == "FILE-42"
 
 
 class FakePublisher:

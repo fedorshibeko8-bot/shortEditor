@@ -63,11 +63,19 @@ class TelegramChannelPublisher:
                 FSInputFile(path),
                 caption=caption,
                 parse_mode="HTML",
+                # Без этого Telegram определяет тип сам и отдаёт `.mp4` как
+                # видео: `message.document` пустой, публикация падает с
+                # «Telegram did not return a document file_id». Канал — хранилище,
+                # файл должен остаться документом без пережатия.
+                disable_content_type_detection=True,
             )
         except Exception as exc:
             raise PublicationError(f"send_document failed: {exc}") from exc
 
-        file_id = message.document.file_id if message.document else ""
+        # Страховка на случай, если сервер всё же вернул видео: file_id годится
+        # любой, а терять уже загруженный в канал файл нельзя.
+        document = message.document or message.video
+        file_id = document.file_id if document else ""
         if not file_id:
             raise PublicationError("Telegram did not return a document file_id")
         return Publication(
