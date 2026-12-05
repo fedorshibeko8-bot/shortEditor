@@ -135,12 +135,15 @@ async def publish_clip(
     *,
     comment: str | None = None,
     publisher: ClipPublisher | None = None,
+    cleaner: ClipCleaner | None = None,
     actor_id: int | None = None,
 ) -> ReviewOutcome:
     """«Опубликовать»: store the render, then close moderation #2.
 
     Without a publisher the status still becomes `published` for backward
     compatibility with existing tests; production wiring always passes one.
+    `cleaner` runs only after the master is safely in the channel: the file in
+    TEMP is a copy of what was just uploaded (SPEC §3.8, S4-02).
     """
     clip = await repository.get_clip(clip_id)
     if clip is None:
@@ -197,6 +200,8 @@ async def publish_clip(
                 "url": publication.url if publication else None,
             },
         )
+    if cleaner is not None:
+        cleaner(clip_id)
     return ReviewOutcome.APPLIED
 
 
