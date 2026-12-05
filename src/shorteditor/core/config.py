@@ -333,9 +333,14 @@ class DubbingTtsConfig(BaseModel):
     fallback_provider: Literal["yandex", "edge", "silero", "elevenlabs"] = "edge"
     voice_male: str = "filipp"
     voice_female: str = "alena"
+    # fallback_provider uses different voice IDs; keep them in config too,
+    # never hardcode a provider-specific voice in the pipeline code.
+    fallback_voice_male: str = "ru-RU-DmitryNeural"
+    fallback_voice_female: str = "ru-RU-SvetlanaNeural"
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
     sample_rate: int = Field(default=48000, ge=8000)
     timeout_seconds: float = Field(default=120, ge=1)
+    ffprobe_binary: str = "ffprobe"
     max_atempo: float = Field(default=1.15, ge=1.0, le=2.0)
     min_atempo: float = Field(default=0.85, ge=0.5, le=1.0)
 

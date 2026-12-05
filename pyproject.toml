@@ -41,6 +41,13 @@ nsfw = [
   "pillow>=10",
   "numpy>=1.26",
 ]
+# Локальный перевод (S6-02) и TTS (S6-03). Silero/torch ставятся вручную,
+# только для офлайн-режима: модель MIT v5_cis_base_nostress.
+dubbing = [
+  "ctranslate2>=4,<5",
+  "tokenizers>=0.15",
+  "edge-tts>=7,<8",
+]
 dev = [
   "ruff>=0.11,<1",
 ]

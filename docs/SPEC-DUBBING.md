@@ -424,9 +424,12 @@ dubbing:
     fallback_provider: edge
     voice_male: filipp
     voice_female: alena
+    fallback_voice_male: ru-RU-DmitryNeural
+    fallback_voice_female: ru-RU-SvetlanaNeural
     speed: 1.0
     sample_rate: 48000
     timeout_seconds: 120
+    ffprobe_binary: ffprobe
     max_atempo: 1.15
     min_atempo: 0.85
   voice:
