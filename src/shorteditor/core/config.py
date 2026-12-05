@@ -111,7 +111,9 @@ class LanguageDetectionConfig(BaseModel):
     enabled: bool = True
     model: str = "tiny"
     segment_seconds: int = Field(default=10, ge=3, le=30)
-    min_probability: float = Field(default=0.5, ge=0, le=1)
+    # Заказчик (D-059): 0.35. Twitch-метка языка часто не совпадает с речью,
+    # а слишком высокий порог отбрасывал нормальные EN/RU-клипы.
+    min_probability: float = Field(default=0.35, ge=0, le=1)
     timeout_seconds: float = Field(default=60, ge=10)
 
 
@@ -314,6 +316,76 @@ class ValidationConfig(BaseModel):
     timeout_seconds: float = Field(default=120, ge=10)
 
 
+class DubbingTranslationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["ct2", "llm"] = "ct2"
+    model: str = "Helsinki-NLP/opus-mt-en-ru"
+    compute_type: str = "int8"
+    timeout_seconds: float = Field(default=60, ge=1)
+    max_chars_per_second: int = Field(default=14, ge=1)
+
+
+class DubbingTtsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["yandex", "edge", "silero", "elevenlabs"] = "yandex"
+    fallback_provider: Literal["yandex", "edge", "silero", "elevenlabs"] = "edge"
+    voice_male: str = "filipp"
+    voice_female: str = "alena"
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    sample_rate: int = Field(default=48000, ge=8000)
+    timeout_seconds: float = Field(default=120, ge=1)
+    max_atempo: float = Field(default=1.15, ge=1.0, le=2.0)
+    min_atempo: float = Field(default=0.85, ge=0.5, le=1.0)
+
+
+class DubbingVoiceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gender_detection: Literal["auto", "male", "female"] = "auto"
+    f0_threshold_hz: int = Field(default=165, ge=50)
+    overrides: dict[str, Literal["male", "female"]] = Field(default_factory=dict)
+
+
+class DubbingAudioConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    separate_vocals: bool = False  # Demucs — вне v1
+    duck_mode: Literal["sidechain", "constant"] = "sidechain"
+    duck_db: float = Field(default=-16, ge=-40, le=0)
+    target_lufs: float = Field(default=-16, ge=-40, le=0)
+    true_peak_db: float = Field(default=-1.5, ge=-10, le=0)
+
+
+class DubbingConfig(BaseModel):
+    """EN→RU dubbing settings (SPEC-DUBBING §7.6). API keys live in `.env`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    source_languages: list[str] = Field(default_factory=lambda: ["en"])
+    target_language: str = "ru"
+    glossary: dict[str, str] = Field(default_factory=dict)
+    translation: DubbingTranslationConfig = Field(
+        default_factory=DubbingTranslationConfig
+    )
+    tts: DubbingTtsConfig = Field(default_factory=DubbingTtsConfig)
+    voice: DubbingVoiceConfig = Field(default_factory=DubbingVoiceConfig)
+    audio: DubbingAudioConfig = Field(default_factory=DubbingAudioConfig)
+    retries: int = Field(default=3, ge=1, le=5)
+
+    @model_validator(mode="after")
+    def validate_dubbing(self) -> DubbingConfig:
+        if not self.source_languages:
+            raise ValueError("dubbing.source_languages must not be empty")
+        if self.target_language in self.source_languages:
+            raise ValueError("dubbing.target_language must differ from source_languages")
+        if self.tts.min_atempo > 1 or self.tts.max_atempo < 1:
+            raise ValueError("dubbing.tts must allow atempo 1.0 (min <= 1 <= max)")
+        return self
+
+
 class PublishConfig(BaseModel):
     """Куда уходит готовый мастер. Хранилище — приватный Telegram-канал (D-045).
 
@@ -357,6 +429,7 @@ class AppConfig(BaseModel):
     subtitles: SubtitlesConfig = Field(default_factory=SubtitlesConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)
     validation: ValidationConfig = Field(default_factory=ValidationConfig)
+    dubbing: DubbingConfig = Field(default_factory=DubbingConfig)
     publish: PublishConfig = Field(default_factory=PublishConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)

@@ -30,6 +30,9 @@ class FilterSettings:
     keywords: tuple[str, ...]
     blocked_keywords: tuple[str, ...] = ()
     languages: frozenset[str] = field(default_factory=frozenset)
+    # При включённой аудиодетекции метка Twitch не решаёт: язык клипа
+    # определяется по речи и позже пишется в `clips.language`.
+    use_audio_language: bool = False
     require_cyrillic_title: bool = False
 
 
@@ -46,6 +49,8 @@ class FilterResult:
     # Принятые клипы, которые стоит показать админу с пометкой «проверь»:
     # превью попало в серую зону проверки на сексуальный контент.
     flagged: tuple[TwitchClip, ...] = ()
+    # Подтверждённый по аудио язык для принятых клипов: clip_id → ru|en|...
+    languages: Mapping[str, str] = field(default_factory=dict)
 
 
 class KnownClipIds(Protocol):
@@ -105,6 +110,7 @@ def build_settings(
             keyword.casefold() for keyword in config.title_blocklist if keyword.strip()
         ),
         languages=frozenset(language.casefold() for language in config.languages if language.strip()),
+        use_audio_language=config.language_detection.enabled,
         # With audio detection on, speech decides. The title heuristic is only
         # a fallback for the case where the detector is explicitly disabled.
         require_cyrillic_title=(
@@ -142,7 +148,11 @@ def evaluate_clip(
         reasons.append("blacklist")
     if settings.allow_channel_ids and clip.broadcaster_id not in settings.allow_channel_ids:
         reasons.append("not_whitelisted")
-    if settings.languages and clip.language.casefold() not in settings.languages:
+    if (
+        settings.languages
+        and not settings.use_audio_language
+        and clip.language.casefold() not in settings.languages
+    ):
         reasons.append("language")
     title = clip.title.casefold()
     # Fallback only: when speech detection is enabled the audio decides, since

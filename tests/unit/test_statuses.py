@@ -14,7 +14,11 @@ from shorteditor.core.statuses import (
         (ClipStatus.SENT_TO_ADMIN, {ClipStatus.APPROVED, ClipStatus.REJECTED}),
         (ClipStatus.APPROVED, {ClipStatus.DOWNLOADING, ClipStatus.FAILED, ClipStatus.REJECTED}),
         (ClipStatus.DOWNLOADING, {ClipStatus.TRANSCRIBING, ClipStatus.FAILED}),
-        (ClipStatus.TRANSCRIBING, {ClipStatus.RENDERING, ClipStatus.FAILED}),
+        (
+            ClipStatus.TRANSCRIBING,
+            {ClipStatus.RENDERING, ClipStatus.DUBBING, ClipStatus.FAILED},
+        ),
+        (ClipStatus.DUBBING, {ClipStatus.RENDERING, ClipStatus.FAILED}),
         (
             ClipStatus.RENDERING,
             {ClipStatus.SENT_FOR_REVIEW, ClipStatus.REVISION, ClipStatus.FAILED},
@@ -23,7 +27,10 @@ from shorteditor.core.statuses import (
             ClipStatus.SENT_FOR_REVIEW,
             {ClipStatus.PUBLISHED, ClipStatus.REVISION, ClipStatus.REJECTED, ClipStatus.FAILED},
         ),
-        (ClipStatus.REVISION, {ClipStatus.RENDERING, ClipStatus.FAILED}),
+        (
+            ClipStatus.REVISION,
+            {ClipStatus.RENDERING, ClipStatus.DUBBING, ClipStatus.FAILED},
+        ),
         (ClipStatus.PUBLISHED, set()),
         (ClipStatus.REJECTED, set()),
         (ClipStatus.FAILED, set()),

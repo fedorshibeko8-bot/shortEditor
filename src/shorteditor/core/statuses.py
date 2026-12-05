@@ -7,6 +7,7 @@ class ClipStatus(str, Enum):
     APPROVED = "approved"
     DOWNLOADING = "downloading"
     TRANSCRIBING = "transcribing"
+    DUBBING = "dubbing"
     RENDERING = "rendering"
     SENT_FOR_REVIEW = "sent_for_review"
     PUBLISHED = "published"
@@ -39,7 +40,13 @@ ALLOWED_TRANSITIONS: dict[ClipStatus, frozenset[ClipStatus]] = {
     }),
     ClipStatus.APPROVED: frozenset({ClipStatus.DOWNLOADING, ClipStatus.FAILED, ClipStatus.REJECTED}),
     ClipStatus.DOWNLOADING: frozenset({ClipStatus.TRANSCRIBING, ClipStatus.FAILED}),
-    ClipStatus.TRANSCRIBING: frozenset({ClipStatus.RENDERING, ClipStatus.FAILED}),
+    # EN-клипы идут через DUBBING: перевод + TTS до рендера (SPEC-DUBBING §7.1).
+    ClipStatus.TRANSCRIBING: frozenset({
+        ClipStatus.RENDERING,
+        ClipStatus.DUBBING,
+        ClipStatus.FAILED,
+    }),
+    ClipStatus.DUBBING: frozenset({ClipStatus.RENDERING, ClipStatus.FAILED}),
     ClipStatus.RENDERING: frozenset({
         ClipStatus.SENT_FOR_REVIEW,
         ClipStatus.REVISION,
@@ -51,7 +58,11 @@ ALLOWED_TRANSITIONS: dict[ClipStatus, frozenset[ClipStatus]] = {
         ClipStatus.REJECTED,
         ClipStatus.FAILED,
     }),
-    ClipStatus.REVISION: frozenset({ClipStatus.RENDERING, ClipStatus.FAILED}),
+    ClipStatus.REVISION: frozenset({
+        ClipStatus.RENDERING,
+        ClipStatus.DUBBING,
+        ClipStatus.FAILED,
+    }),
     ClipStatus.PUBLISHED: frozenset(),
     ClipStatus.REJECTED: frozenset(),
     ClipStatus.FAILED: frozenset(),

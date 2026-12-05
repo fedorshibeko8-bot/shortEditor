@@ -5,7 +5,7 @@ parser:
   # html = публичные страницы Twitch через headless-браузер, без ключей API.
   # helix = официальный Helix API (нужны TWITCH_CLIENT_ID/SECRET).
   source: html
-  languages: ["ru"]          # пусто = без фильтра по языку
+  languages: ["ru", "en"]    # оба языка в одном окне; язык клипа решает аудиодетектор
   browser_timeout_seconds: 30
   http_timeout_seconds: 10
   http_max_attempts: 3
@@ -61,7 +61,7 @@ parser:
     enabled: true
     model: tiny              # ~75 МБ, скачивается один раз
     segment_seconds: 10
-    min_probability: 0.5
+    min_probability: 0.35    # D-059: ниже — отказ language_audio:<lang>:<prob>
     timeout_seconds: 60
 
 queue:
@@ -158,6 +158,42 @@ validation:
   ssim_threshold: 0.80         # ниже — исходник покропали/сдвинули
   sample_percent: 25           # кадр берётся с четверти клипа
   timeout_seconds: 120
+
+# EN→RU: конфиг S6-01; реальные ключи API — только в .env (SPEC-DUBBING §7.6).
+dubbing:
+  enabled: true
+  source_languages: ["en"]
+  target_language: ru
+  glossary:
+    "GTA": "ГТА"
+    "streamer": "стример"
+  translation:
+    provider: ct2
+    model: Helsinki-NLP/opus-mt-en-ru
+    compute_type: int8
+    timeout_seconds: 60
+    max_chars_per_second: 14
+  tts:
+    provider: yandex
+    fallback_provider: edge
+    voice_male: filipp
+    voice_female: alena
+    speed: 1.0
+    sample_rate: 48000
+    timeout_seconds: 120
+    max_atempo: 1.15
+    min_atempo: 0.85
+  voice:
+    gender_detection: auto
+    f0_threshold_hz: 165
+    overrides: {}            # channel_login: male|female
+  audio:
+    separate_vocals: false   # Demucs вне v1
+    duck_mode: sidechain     # sidechain под речью; constant — только fallback
+    duck_db: -16
+    target_lufs: -16
+    true_peak_db: -1.5
+  retries: 3
 
 publish:
   provider: telegram          # мастер уходит документом в приватный канал (D-045), R2 не используется

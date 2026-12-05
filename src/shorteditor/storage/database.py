@@ -4,7 +4,9 @@ from pathlib import Path
 
 import aiosqlite
 
-SCHEMA_VERSION = 6
+# v7: `clips.language` (S6-01). Следующая версия, зарезервированная под таблицу
+# `dubs` (S6-04), — v8: так миграция дубляжа не конфликтует с уже применённой.
+SCHEMA_VERSION = 7
 
 
 async def initialize_database(database_path: str | Path) -> None:
@@ -37,6 +39,7 @@ async def initialize_database(database_path: str | Path) -> None:
                 channel_name TEXT,
                 category_id TEXT,
                 category_name TEXT,
+                language TEXT,
                 clip_url TEXT,
                 duration_sec REAL,
                 views INTEGER,
@@ -83,6 +86,7 @@ async def initialize_database(database_path: str | Path) -> None:
             ("storage_file_id", "TEXT"),
             ("storage_url", "TEXT"),
             ("published_at", "TEXT"),
+            ("language", "TEXT"),
         ):
             if name not in columns:
                 await db.execute(f"ALTER TABLE clips ADD COLUMN {name} {definition}")
@@ -210,10 +214,14 @@ async def initialize_database(database_path: str | Path) -> None:
                 "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
                 (5,),
             )
-        if current_version < SCHEMA_VERSION:
-            # v6 adds admin claims and the `clip_cards` table (applied above).
+        if current_version < 6:
+            # v6 добавил claims и `clip_cards` (создаются безусловно выше).
             await db.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
-                (SCHEMA_VERSION,),
+                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (6)"
+            )
+        if current_version < 7:
+            # v7 добавил `clips.language` через ALTER-цикл выше.
+            await db.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (7)"
             )
         await db.commit()

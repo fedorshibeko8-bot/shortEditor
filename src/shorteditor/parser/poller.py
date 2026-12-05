@@ -46,6 +46,23 @@ ClientFactory = Callable[[ParserConfig], ClipClient]
 ConfigProvider = Callable[[], ParserConfig]
 
 
+def language_breakdown(result: FilterResult) -> dict[str, int]:
+    """Разбивка тика на ru/en/other по языку, подтверждённому по аудио."""
+
+    counts = {"ru": 0, "en": 0, "other": 0}
+    languages: dict[str, str] = dict(result.languages)
+    for rejected in result.rejected:
+        for reason in rejected.reasons:
+            if reason.startswith("language_audio:"):
+                languages[rejected.clip.id] = reason.split(":", 2)[1]
+                break
+    clips = [*result.accepted, *(item.clip for item in result.rejected)]
+    for clip in clips:
+        language = languages.get(clip.id) or clip.language or "unknown"
+        counts[language if language in counts else "other"] += 1
+    return counts
+
+
 class ClipPoller:
     """One scheduler tick: fetch, filter, store and send candidate cards."""
 
@@ -128,7 +145,7 @@ class ClipPoller:
         failed = 0
         skipped = 0
         for clip in candidates:
-            created = await self._store(clip)
+            created = await self._store(clip, result.languages.get(clip.id))
             if not created:
                 # `existing_clip_ids(skip_new=True)` deliberately keeps clips
                 # left in `new` by a failed card delivery. INSERT OR IGNORE also
@@ -157,6 +174,7 @@ class ClipPoller:
                 "accepted": len(result.accepted),
                 "rejected": len(result.rejected),
                 "rejection_reasons": dict(rejection_reasons.most_common(8)),
+                "languages": language_breakdown(result),
                 "sent": sent,
                 "failed": failed,
                 "skipped": skipped,
@@ -173,6 +191,7 @@ class ClipPoller:
             return result
         accepted: list[TwitchClip] = []
         rejected = list(result.rejected)
+        detected: dict[str, str] = {}
         for clip in result.accepted:
             guess = await self._language_detector.detect(clip)
             if guess is None:
@@ -183,6 +202,7 @@ class ClipPoller:
                 language in settings.languages
                 and guess.probability >= self._language_detector.config.min_probability
             ):
+                detected[clip.id] = language
                 accepted.append(clip)
             else:
                 rejected.append(
@@ -195,6 +215,7 @@ class ClipPoller:
             accepted=tuple(accepted),
             rejected=tuple(rejected),
             flagged=result.flagged,
+            languages=detected,
         )
 
     async def _fetch(self, config: ParserConfig) -> tuple[list[TwitchClip], FilterSettings]:
@@ -250,7 +271,9 @@ class ClipPoller:
             if reason is None:
                 continue
             try:
-                await self._store_rejected(rejected.clip, reason)
+                await self._store_rejected(
+                    rejected.clip, reason, result.languages.get(rejected.clip.id)
+                )
             except Exception as exc:  # noqa: BLE001 - caching must not break the tick
                 logger.warning(
                     "parser_reject_store_failed",
@@ -262,9 +285,10 @@ class ClipPoller:
                     },
                 )
 
-    def _clip_fields(self, clip: TwitchClip) -> dict[str, Any]:
+    def _clip_fields(self, clip: TwitchClip, language: str | None = None) -> dict[str, Any]:
         return {
             "title": clip.title,
+            "language": language,
             "channel_login": clip.broadcaster_login or clip.broadcaster_id,
             "channel_name": clip.broadcaster_name or clip.broadcaster_login,
             "category_id": clip.game_id,
@@ -275,15 +299,19 @@ class ClipPoller:
             "created_at": clip.created_at.isoformat().replace("+00:00", "Z"),
         }
 
-    async def _store(self, clip: TwitchClip) -> bool:
-        return await self.repository.create_clip(clip.id, **self._clip_fields(clip))
+    async def _store(self, clip: TwitchClip, language: str | None = None) -> bool:
+        return await self.repository.create_clip(
+            clip.id, **self._clip_fields(clip, language)
+        )
 
-    async def _store_rejected(self, clip: TwitchClip, reason: str) -> bool:
+    async def _store_rejected(
+        self, clip: TwitchClip, reason: str, language: str | None = None
+    ) -> bool:
         return await self.repository.create_clip(
             clip.id,
             status=ClipStatus.REJECTED,
             rejection_reason=reason,
-            **self._clip_fields(clip),
+            **self._clip_fields(clip, language),
         )
 
     async def _send(self, clip: TwitchClip, flagged: bool) -> int:
