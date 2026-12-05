@@ -17,6 +17,7 @@ from aiogram.types import BotCommand
 from pydantic import ValidationError
 
 from shorteditor.bot.admin_health import AdminReachability
+from shorteditor.bot.digest import send_daily_digest
 from shorteditor.bot.expiry import cleanup_journal, expire_admin_claims, expire_candidates
 from shorteditor.bot.handlers import create_handlers
 from shorteditor.bot.middleware import AdminOnlyMiddleware
@@ -196,6 +197,8 @@ class BotApplication:
                 cleaner=cleaner,
                 publisher=publisher,
                 claim_minutes=config.parser.claim_timeout_minutes,
+                cleanup_after_publish=config.publish.cleanup_temp_after_publish,
+                cleanup_after_reject=config.publish.cleanup_temp_after_reject,
             )
         )
         await self.bot.set_my_commands(
@@ -291,6 +294,12 @@ class BotApplication:
                 cleanup_journal,
                 repository,
                 config.parser.journal_retention_days,
+            )
+        if "daily_digest" not in jobs:
+            jobs["daily_digest"] = partial(
+                send_daily_digest,
+                repository,
+                notifier,
             )
 
         scheduled_jobs = _build_scheduler_jobs(

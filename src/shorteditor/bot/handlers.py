@@ -153,6 +153,8 @@ def create_handlers(
     cleaner: ClipCleaner | None = None,
     publisher: ClipPublisher | None = None,
     claim_minutes: int = 10,
+    cleanup_after_publish: bool = True,
+    cleanup_after_reject: bool = True,
 ) -> Router:
     router = Router(name="bot")
     clip_repository = repository or ClipRepository(database_path)
@@ -521,6 +523,9 @@ def create_handlers(
                 clip_repository,
                 clip_id,
                 publisher=publisher,
+                # Мастер уже в канале, локальная копия больше не нужна —
+                # но только если заказчик не выключил очистку в конфиге.
+                cleaner=cleaner if cleanup_after_publish else None,
                 actor_id=user.id if user is not None else None,
             )
             if outcome is review.ReviewOutcome.PUBLISH_FAILED:
@@ -529,13 +534,17 @@ def create_handlers(
                     show_alert=True,
                 )
                 return
+            published = await clip_repository.get_clip(clip_id)
+            suffix = f"✅ Опубликовал: {name}"
+            if published is not None and published.storage_url:
+                suffix = f"{suffix}\n🔗 {published.storage_url}"
             await _finish_review(
                 query,
                 clip_id,
                 outcome,
                 "Опубликовано",
                 "Уже опубликовано",
-                suffix=f"✅ Опубликовал: {name}",
+                suffix=suffix,
             )
             return
 
@@ -544,7 +553,7 @@ def create_handlers(
                 clip_repository,
                 clip_id,
                 comment="rejected_at_review",
-                cleaner=cleaner,
+                cleaner=cleaner if cleanup_after_reject else None,
                 actor_id=user.id if user is not None else None,
             )
             await _finish_review(

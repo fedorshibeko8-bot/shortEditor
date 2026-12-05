@@ -11,7 +11,7 @@ from shorteditor.pipeline.cleanup import ClipCleaner
 from shorteditor.pipeline.text import TextOverrideError
 from shorteditor.pipeline.transcribe import Word, words_to_json
 from shorteditor.storage.database import initialize_database
-from shorteditor.storage.repository import ClipRepository, RenderOptions
+from shorteditor.storage.repository import ClipRepository, Publication, RenderOptions
 
 TRANSCRIPT = [
     Word(0.0, 0.4, "Привет"),
@@ -75,6 +75,27 @@ async def prepare_reviewed_clip(
     return repository
 
 
+class FakePublisher:
+    """Records what was sent and returns a channel link, like the real publisher."""
+
+    def __init__(self) -> None:
+        self.published: list[str] = []
+
+    async def publish(self, clip_id: str) -> Publication:
+        self.published.append(clip_id)
+        return Publication(
+            chat_id=-100123,
+            message_id=7,
+            file_id="file-id",
+            url="https://t.me/c/123/7",
+        )
+
+
+class FailingPublisher:
+    async def publish(self, clip_id: str) -> Publication:
+        raise RuntimeError("Telegram is unreachable")
+
+
 @pytest.mark.asyncio
 async def test_publish_marks_clip_and_version_published(tmp_path: Path) -> None:
     repository = await prepare_reviewed_clip(tmp_path)
@@ -127,6 +148,58 @@ async def test_reject_removes_temp_directories_and_keeps_channel(tmp_path: Path)
         assert (tmp_path / name / "other-clip").is_dir()
     latest = await repository.latest_render("clip-1")
     assert latest is not None and latest.status is RenderStatus.REJECTED
+
+
+@pytest.mark.asyncio
+async def test_publish_removes_temp_directories_after_the_upload(tmp_path: Path) -> None:
+    repository = await prepare_reviewed_clip(tmp_path)
+    for name in ("downloads", "audio", "rendered"):
+        (tmp_path / name / "other-clip").mkdir(parents=True, exist_ok=True)
+        (tmp_path / name / "other-clip" / "file.bin").write_bytes(b"x")
+    cleaner = ClipCleaner(
+        (tmp_path / "downloads", tmp_path / "audio", tmp_path / "rendered")
+    )
+    publisher = FakePublisher()
+
+    outcome = await review.publish_clip(
+        repository, "clip-1", publisher=publisher, cleaner=cleaner
+    )
+
+    assert outcome is review.ReviewOutcome.APPLIED
+    assert publisher.published == ["clip-1"]
+    for name in ("downloads", "audio", "rendered"):
+        # `rendered/clip-1` was created by the fixture and must be gone now
+        assert not (tmp_path / name / "clip-1").exists()
+        # a neighbour clip and the database are never touched
+        assert (tmp_path / name / "other-clip" / "file.bin").is_file()
+    assert (tmp_path / "shorteditor.db").is_file()
+    clip = await repository.get_clip("clip-1")
+    assert clip is not None and clip.storage_url == "https://t.me/c/123/7"
+
+
+@pytest.mark.asyncio
+async def test_publish_keeps_temp_when_no_cleaner_is_passed(tmp_path: Path) -> None:
+    """`publish.cleanup_temp_after_publish: false` reaches here as cleaner=None."""
+
+    repository = await prepare_reviewed_clip(tmp_path)
+
+    await review.publish_clip(repository, "clip-1", publisher=FakePublisher())
+
+    assert (tmp_path / "rendered" / "clip-1" / "v1" / "render.mp4").is_file()
+
+
+@pytest.mark.asyncio
+async def test_publish_does_not_clean_when_the_upload_failed(tmp_path: Path) -> None:
+    repository = await prepare_reviewed_clip(tmp_path)
+    cleaner = ClipCleaner((tmp_path / "rendered",))
+
+    outcome = await review.publish_clip(
+        repository, "clip-1", publisher=FailingPublisher(), cleaner=cleaner
+    )
+
+    assert outcome is review.ReviewOutcome.PUBLISH_FAILED
+    # the local file is the only copy left — it must survive a failed upload
+    assert (tmp_path / "rendered" / "clip-1" / "v1" / "render.mp4").is_file()
 
 
 @pytest.mark.asyncio

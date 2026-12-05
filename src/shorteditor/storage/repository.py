@@ -16,13 +16,12 @@ from shorteditor.core.statuses import ClipStatus, RenderStatus, assert_transitio
 
 
 async def begin_immediate(db: aiosqlite.Connection, *, attempts: int = 3) -> None:
-    """`BEGIN IMMEDIATE` with a retry for the WAL shared-memory race.
+    """`BEGIN IMMEDIATE` with a short retry for transient lock/readonly errors.
 
-    In WAL mode SQLite deletes `-wal`/`-shm` when the last connection closes.
-    Two connections opening at the same moment can race to recreate the shared
-    memory file, and the loser gets `SQLITE_READONLY` ("attempt to write a
-    readonly database") instead of `SQLITE_BUSY`. The condition is transient,
-    so a short backoff is enough; anything else is re-raised immediately.
+    The journal is a rollback journal, not WAL (D-061), but a second writer can
+    still hold the lock for a few milliseconds: `SQLITE_BUSY` and the rarer
+    `SQLITE_READONLY` after an interrupted connection are transient, so a short
+    backoff is enough; anything else is re-raised immediately.
     """
     for attempt in range(1, attempts + 1):
         try:
@@ -58,6 +57,28 @@ class ExpiredCandidate:
     chat_id: int | None
     message_id: int | None
     caption: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class DigestCounts:
+    """Суточные числа для сводки админу (SPEC §3.9, S4-03)."""
+
+    found: int
+    approved: int
+    published: int
+    rejected: int
+    expired: int
+    failed: int
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "found": self.found,
+            "approved": self.approved,
+            "published": self.published,
+            "rejected": self.rejected,
+            "expired": self.expired,
+            "failed": self.failed,
+        }
 
 
 class ClaimStatus(str, Enum):
@@ -119,6 +140,9 @@ class ClipRecord:
     owner_id: int | None = None
     owner_name: str | None = None
     claim_deadline: str | None = None
+    # Ссылка на сообщение в канале-хранилище (`https://t.me/c/...`), появляется
+    # после публикации; нужна уведомлению «опубликовано» (S4-03).
+    storage_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -284,12 +308,65 @@ class ClipRepository:
             await db.commit()
         return deleted_clips, deleted_events
 
+    async def digest_counts(self, *, hours: int = 24) -> DigestCounts:
+        """Counts for the daily digest: found/approved/published + rejected split.
+
+        `expired` is kept apart from admin rejections: a candidate nobody looked
+        at is not a decision (SPEC §3.9).
+        """
+        if hours < 1:
+            raise ValueError("hours must be at least 1")
+        window = f"-{hours} hours"
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                """
+                SELECT
+                  (SELECT COUNT(*) FROM clips
+                    WHERE created_record_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', :window)),
+                  (SELECT COUNT(*) FROM events
+                    WHERE event_type = 'status_transition'
+                      AND status = :approved
+                      AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', :window)),
+                  (SELECT COUNT(*) FROM clips
+                    WHERE status = :published
+                      AND published_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', :window)),
+                  (SELECT COUNT(*) FROM clips
+                    WHERE status = :rejected
+                      AND COALESCE(rejection_reason, '') <> 'expired'
+                      AND updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', :window)),
+                  (SELECT COUNT(*) FROM clips
+                    WHERE status = :rejected
+                      AND rejection_reason = 'expired'
+                      AND updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', :window)),
+                  (SELECT COUNT(*) FROM clips
+                    WHERE status = :failed
+                      AND updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', :window))
+                """,
+                {
+                    "window": window,
+                    "approved": ClipStatus.APPROVED.value,
+                    "published": ClipStatus.PUBLISHED.value,
+                    "rejected": ClipStatus.REJECTED.value,
+                    "failed": ClipStatus.FAILED.value,
+                },
+            )
+            row = await cursor.fetchone()
+        found, approved, published, rejected, expired, failed = (int(value) for value in row)
+        return DigestCounts(
+            found=found,
+            approved=approved,
+            published=published,
+            rejected=rejected,
+            expired=expired,
+            failed=failed,
+        )
+
     async def get_clip(self, clip_id: str) -> ClipRecord | None:
         async with aiosqlite.connect(self.database_path) as db:
             cursor = await db.execute(
                 """
                 SELECT clip_id, status, clip_url, duration_sec, title, channel_login,
-                       owner_id, owner_name, claim_deadline
+                       owner_id, owner_name, claim_deadline, storage_url
                 FROM clips
                 WHERE clip_id = ?
                 """,
@@ -308,6 +385,7 @@ class ClipRepository:
             owner_id=row[6],
             owner_name=row[7],
             claim_deadline=row[8],
+            storage_url=row[9],
         )
 
     async def save_transcript(self, clip_id: str, payload: str) -> bool:
