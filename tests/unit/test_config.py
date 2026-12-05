@@ -87,7 +87,7 @@ def test_config_defaults_match_example_values() -> None:
     assert config.subtitles.margin_v_percent == 60
     assert config.render.fit == "contain"
     assert config.render.fps == "auto"
-    assert config.publish.retention_days == 180
+    assert config.publish.provider == "telegram"
     assert config.render.max_size_mb == 45
     assert config.render.crf_step == 4
     assert config.render.max_size_retries == 2

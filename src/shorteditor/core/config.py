@@ -315,14 +315,17 @@ class ValidationConfig(BaseModel):
 
 
 class PublishConfig(BaseModel):
+    """Куда уходит готовый мастер. Хранилище — приватный Telegram-канал (D-045).
+
+    Полей вида `key_template`/`retention_days` здесь нет намеренно: они описывали
+    объект в S3-совместимом бакете, от которого заказчик отказался (U-13).
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     provider: str = "telegram"
-    key_template: str = "{yyyy}/{mm}/{dd}/{clip_id}.mp4"
-    meta_template: str = "{yyyy}/{mm}/{dd}/{clip_id}.meta.json"
     cleanup_temp_after_publish: bool = True
     cleanup_temp_after_reject: bool = True
-    retention_days: int = Field(default=180, ge=1)
 
 
 class NotificationsConfig(BaseModel):
