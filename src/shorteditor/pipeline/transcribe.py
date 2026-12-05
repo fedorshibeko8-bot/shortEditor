@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from shorteditor.core.config import TranscribeConfig
+from shorteditor.core.config import DubbingConfig, TranscribeConfig
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.pipeline.audio import AudioError, audio_path
 from shorteditor.pipeline.download import SOURCE_FILENAME
@@ -197,9 +197,7 @@ def load_wav_samples(audio: Path) -> np.ndarray:
             f"WAV {audio} is {rate} Hz, whisper needs {WHISPER_SAMPLE_RATE} Hz"
         )
     if channels != 1 or width != 2:
-        raise TranscriptionError(
-            f"WAV {audio} is {channels}ch/{width * 8}bit, expected 1ch/16bit"
-        )
+        raise TranscriptionError(f"WAV {audio} is {channels}ch/{width * 8}bit, expected 1ch/16bit")
     if not frames:
         raise TranscriptionError(f"WAV {audio} has no samples")
     return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
@@ -312,10 +310,7 @@ def apply_glossary(words: list[Word], glossary: dict[str, str]) -> list[Word]:
     def replace(match: re.Match[str]) -> str:
         return lookup.get(match.group(0).casefold(), match.group(0))
 
-    return [
-        Word(word.start, word.end, pattern.sub(replace, word.text))
-        for word in words
-    ]
+    return [Word(word.start, word.end, pattern.sub(replace, word.text)) for word in words]
 
 
 def words_to_json(words: list[Word]) -> str:
@@ -368,9 +363,7 @@ class Transcriber:
         self.provider = provider or build_provider(config)
         self._logger = logging.getLogger(__name__)
 
-    async def transcribe(
-        self, audio: Path, *, language: str | None = None
-    ) -> list[Word]:
+    async def transcribe(self, audio: Path, *, language: str | None = None) -> list[Word]:
         """`language` overrides the config default for this clip only (S6-01)."""
 
         started = time.monotonic()
@@ -450,9 +443,7 @@ class Transcriber:
             },
         )
 
-    async def _run(
-        self, audio: Path, model: str, language: str | None = None
-    ) -> Transcription:
+    async def _run(self, audio: Path, model: str, language: str | None = None) -> Transcription:
         try:
             return await self.provider.transcribe(
                 audio,
@@ -510,12 +501,14 @@ class TranscribeStep:
         *,
         audio_directory: str | Path,
         downloads_directory: str | Path,
+        dubbing: DubbingConfig | None = None,
     ) -> None:
         self.repository = repository
         self.extractor = extractor
         self.transcriber = transcriber
         self.audio_directory = Path(audio_directory)
         self.downloads_directory = Path(downloads_directory)
+        self.dubbing = dubbing
         self._logger = logging.getLogger(__name__)
 
     async def __call__(self, clip_id: str) -> None:
@@ -537,9 +530,7 @@ class TranscribeStep:
             # Язык клипа уже подтверждён по короткому фрагменту до модерации;
             # жёсткий `"ru"` из конфига больше не навязывается EN-клипам.
             expected = (clip.language or "").casefold().split("-", 1)[0]
-            words = await self.transcriber.transcribe(
-                audio, language=expected or None
-            )
+            words = await self.transcriber.transcribe(audio, language=expected or None)
             if expected in {"ru", "en"}:
                 detected = await self.transcriber.detect_language(audio)
                 if detected is not None:
@@ -562,7 +553,16 @@ class TranscribeStep:
             await self.repository.save_transcript(clip_id, words_to_json(words))
             self._log(clip_id, "transcribe_stored", started, words=len(words))
 
-        await self.repository.transition(clip_id, ClipStatus.RENDERING)
+        needs_dubbing = (
+            self.dubbing is not None
+            and self.dubbing.enabled
+            and expected in self.dubbing.source_languages
+            and expected != self.dubbing.target_language
+        )
+        await self.repository.transition(
+            clip_id,
+            ClipStatus.DUBBING if needs_dubbing else ClipStatus.RENDERING,
+        )
 
     async def _ensure_audio(self, clip_id: str) -> Path:
         destination = audio_path(self.audio_directory, clip_id)

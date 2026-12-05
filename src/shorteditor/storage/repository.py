@@ -162,11 +162,24 @@ class RenderOptions:
     hook_text: str | None = None
 
     def is_empty(self) -> bool:
-        return (
-            self.text_override is None
-            and self.subtitles_mode is None
-            and self.hook_text is None
-        )
+        return self.text_override is None and self.subtitles_mode is None and self.hook_text is None
+
+
+@dataclass(frozen=True)
+class DubRecord:
+    """One version of the Russian dub track (S6-04, schema v8)."""
+
+    clip_id: str
+    version: int
+    status: str
+    source_language: str | None = None
+    target_language: str | None = None
+    tts_provider: str | None = None
+    voice: str | None = None
+    voice_gender: str | None = None
+    translation_path: str | None = None
+    audio_path: str | None = None
+    metrics_json: str | None = None
 
 
 @dataclass(frozen=True)
@@ -282,8 +295,7 @@ class ClipRepository:
             while chunk := list(islice(ids, 500)):
                 placeholders = ", ".join("?" for _ in chunk)
                 cursor = await db.execute(
-                    f"SELECT clip_id FROM clips WHERE clip_id IN ({placeholders})"
-                    f"{status_clause}",
+                    f"SELECT clip_id FROM clips WHERE clip_id IN ({placeholders}){status_clause}",
                     chunk,
                 )
                 existing.update(row[0] for row in await cursor.fetchall())
@@ -299,8 +311,7 @@ class ClipRepository:
             raise ValueError("days must be at least 1")
         async with aiosqlite.connect(self.database_path) as db:
             cursor = await db.execute(
-                "DELETE FROM events WHERE created_at < "
-                "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
+                "DELETE FROM events WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
                 (f"-{days} days",),
             )
             deleted_events = cursor.rowcount
@@ -566,8 +577,7 @@ class ClipRepository:
     ) -> None:
         """Remember every delivered copy so later updates reach all admins."""
         rows = [
-            (clip_id, stage, chat_id, message_id, caption)
-            for chat_id, message_id, caption in cards
+            (clip_id, stage, chat_id, message_id, caption) for chat_id, message_id, caption in cards
         ]
         if not rows:
             return
@@ -584,9 +594,7 @@ class ClipRepository:
             )
             await db.commit()
 
-    async def card_refs(
-        self, clip_id: str, stage: str | None = None
-    ) -> list[CardRef]:
+    async def card_refs(self, clip_id: str, stage: str | None = None) -> list[CardRef]:
         async with aiosqlite.connect(self.database_path) as db:
             if stage is None:
                 cursor = await db.execute(
@@ -756,9 +764,7 @@ class ClipRepository:
             title=title,
         )
 
-    async def touch_claim(
-        self, clip_id: str, admin_id: int, *, ttl_minutes: int
-    ) -> bool:
+    async def touch_claim(self, clip_id: str, admin_id: int, *, ttl_minutes: int) -> bool:
         """Extend the claim after an owner action; ``False`` means not the owner."""
         if ttl_minutes < 1:
             raise ValueError("ttl_minutes must be at least 1")
@@ -838,9 +844,7 @@ class ClipRepository:
                     (
                         clip_id,
                         status,
-                        json.dumps(
-                            {"admin_id": owner_id, "admin_name": owner_name}
-                        ),
+                        json.dumps({"admin_id": owner_id, "admin_name": owner_name}),
                     ),
                 )
                 expired.append(
@@ -1221,9 +1225,7 @@ class ClipRepository:
                         ClipStatus.FAILED.value if failed else status.value,
                         status.value,
                         "worker_failed" if failed else "worker_attempt_failed",
-                        json.dumps(
-                            {"attempt": attempt_count, "max_attempts": max_attempts}
-                        ),
+                        json.dumps({"attempt": attempt_count, "max_attempts": max_attempts}),
                         error,
                     ),
                 )
@@ -1509,6 +1511,7 @@ class ClipRepository:
         *,
         options: RenderOptions,
         comment: str | None = None,
+        target: ClipStatus = ClipStatus.RENDERING,
     ) -> bool:
         """Store overrides and send the clip back to `rendering` without ASR.
 
@@ -1527,7 +1530,7 @@ class ClipRepository:
                 return False
 
             assert_transition(ClipStatus.SENT_FOR_REVIEW, ClipStatus.REVISION)
-            assert_transition(ClipStatus.REVISION, ClipStatus.RENDERING)
+            assert_transition(ClipStatus.REVISION, target)
 
             await db.execute(
                 """
@@ -1547,7 +1550,7 @@ class ClipRepository:
                 SET status = ?, claim_deadline = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE clip_id = ?
                 """,
-                (ClipStatus.RENDERING.value, clip_id),
+                (target.value, clip_id),
             )
             await db.execute(
                 """
@@ -1558,9 +1561,9 @@ class ClipRepository:
                 """,
                 (RenderStatus.REVISION.value, comment, clip_id, clip_id),
             )
-            for source, target in (
+            for source, next_status in (
                 (ClipStatus.SENT_FOR_REVIEW, ClipStatus.REVISION),
-                (ClipStatus.REVISION, ClipStatus.RENDERING),
+                (ClipStatus.REVISION, target),
             ):
                 await db.execute(
                     """
@@ -1569,12 +1572,84 @@ class ClipRepository:
                     """,
                     (
                         clip_id,
-                        target.value,
-                        target.value,
+                        next_status.value,
+                        next_status.value,
                         json.dumps(
-                            {"from": source.value, "to": target.value, "comment": comment}
+                            {
+                                "from": source.value,
+                                "to": next_status.value,
+                                "comment": comment,
+                            }
                         ),
                     ),
                 )
             await db.commit()
             return True
+
+    async def save_dub(self, record: DubRecord) -> None:
+        """Insert or update one dub version; earlier versions stay untouched."""
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute(
+                """
+                INSERT INTO dubs(
+                    clip_id, version, status, source_language, target_language,
+                    tts_provider, voice, voice_gender, translation_path,
+                    audio_path, metrics_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(clip_id, version) DO UPDATE SET
+                    status = excluded.status,
+                    tts_provider = excluded.tts_provider,
+                    voice = excluded.voice,
+                    voice_gender = excluded.voice_gender,
+                    translation_path = excluded.translation_path,
+                    audio_path = excluded.audio_path,
+                    metrics_json = excluded.metrics_json,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                """,
+                (
+                    record.clip_id,
+                    record.version,
+                    record.status,
+                    record.source_language,
+                    record.target_language,
+                    record.tts_provider,
+                    record.voice,
+                    record.voice_gender,
+                    record.translation_path,
+                    record.audio_path,
+                    record.metrics_json,
+                ),
+            )
+            await db.commit()
+
+    async def get_dub(self, clip_id: str, version: int | None = None) -> DubRecord | None:
+        """Latest dub version, or an explicit one."""
+        columns = (
+            "clip_id, version, status, source_language, target_language, "
+            "tts_provider, voice, voice_gender, translation_path, audio_path, "
+            "metrics_json"
+        )
+        async with aiosqlite.connect(self.database_path) as db:
+            if version is None:
+                cursor = await db.execute(
+                    f"SELECT {columns} FROM dubs WHERE clip_id = ? ORDER BY version DESC LIMIT 1",
+                    (clip_id,),
+                )
+            else:
+                cursor = await db.execute(
+                    f"SELECT {columns} FROM dubs WHERE clip_id = ? AND version = ?",
+                    (clip_id, version),
+                )
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return DubRecord(*row)
+
+    async def next_dub_version(self, clip_id: str) -> int:
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM dubs WHERE clip_id = ?",
+                (clip_id,),
+            )
+            row = await cursor.fetchone()
+        return int(row[0]) + 1 if row else 1

@@ -12,6 +12,7 @@ from typing import Protocol
 from shorteditor.core.config import RenderConfig, SubtitlesConfig
 from shorteditor.core.statuses import ClipStatus, RenderStatus
 from shorteditor.pipeline.download import SOURCE_FILENAME, CommandResult, run_command
+from shorteditor.pipeline.dubbing import load_dubbing_meta
 from shorteditor.pipeline.subtitles import build_ass, write_ass
 from shorteditor.pipeline.text import SubtitleLine, override_lines, postprocess
 from shorteditor.pipeline.transcribe import Word, words_from_json
@@ -120,10 +121,15 @@ def build_render_meta(
     fit: FitOutcome,
     config: RenderConfig,
     validation: ValidationReport | None = None,
+    dubbing: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    """Render sidecar payload: the `render` block of the §3.8 schema."""
+    """Render sidecar payload: the `render` block of the §3.8 schema.
+
+    Dubbed clips carry the dubbing block too, so `meta.json` is schema v2;
+    Russian clips keep v1 and the block stays absent.
+    """
     payload: dict[str, object] = {
-        "schema_version": META_SCHEMA_VERSION,
+        "schema_version": 2 if dubbing is not None else META_SCHEMA_VERSION,
         "clip_id": clip_id,
         "clip_url": clip_url,
         "render": {
@@ -150,6 +156,8 @@ def build_render_meta(
     }
     if validation is not None:
         payload["validation"] = validation.as_meta()
+    if dubbing is not None:
+        payload["dubbing"] = dubbing
     return payload
 
 
@@ -245,9 +253,7 @@ def subtitle_center_y(
     if config.placement != "below_video":
         return None
     frame_height = render_config.height
-    _top, bottom = contained_bounds(
-        render_config.width, frame_height, source.width, source.height
-    )
+    _top, bottom = contained_bounds(render_config.width, frame_height, source.width, source.height)
     available = frame_height - bottom
     if available < MIN_BELOW_VIDEO_GAP_PX:
         return None
@@ -303,8 +309,7 @@ def build_filter_graph(
             f"crop={width}:{height},{effect},setsar=1[bgv]"
         )
         chains.append(
-            f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            "setsar=1[fgv]"
+            f"[fg]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1[fgv]"
         )
         chains.append("[bgv][fgv]overlay=(W-w)/2:(H-h)/2[base]")
     else:
@@ -678,6 +683,7 @@ class RenderStep:
                 fit=fit,
                 config=self.render_config,
                 validation=report,
+                dubbing=load_dubbing_meta(clip_id),
             ),
         )
         self._logger.info(

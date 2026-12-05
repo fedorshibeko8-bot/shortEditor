@@ -41,8 +41,11 @@ from shorteditor.parser.web import WebClipsClient
 from shorteditor.pipeline.audio import FfmpegAudioExtractor
 from shorteditor.pipeline.cleanup import ClipCleaner
 from shorteditor.pipeline.download import DownloadStep, FfprobeProbe, YtDlpFetcher
+from shorteditor.pipeline.dubbing import DubStep
 from shorteditor.pipeline.render import FfmpegRenderer, RenderStep, ReviewNotifier
 from shorteditor.pipeline.transcribe import Transcriber, TranscribeStep
+from shorteditor.pipeline.translation import TranslationService
+from shorteditor.pipeline.tts import TtsService
 from shorteditor.pipeline.validation import RenderValidator
 from shorteditor.storage.database import initialize_database
 from shorteditor.storage.repository import ClipRepository
@@ -119,6 +122,15 @@ class BotApplication:
             Transcriber(config.transcribe),
             audio_directory=config.audio.directory,
             downloads_directory=config.download.directory,
+            dubbing=config.dubbing,
+        )
+        dub = DubStep(
+            repository,
+            TranslationService(config.dubbing),
+            lambda clip_id: TtsService(config.dubbing, clip_id=clip_id, cache_root="data/dubbing"),
+            config.dubbing,
+            downloads_directory=config.download.directory,
+            audio_directory=config.audio.directory,
         )
         render = RenderStep(
             repository,
@@ -137,6 +149,7 @@ class BotApplication:
             ClipStatus.APPROVED: download,
             ClipStatus.DOWNLOADING: download,
             ClipStatus.TRANSCRIBING: transcribe,
+            ClipStatus.DUBBING: dub,
             ClipStatus.RENDERING: render,
         }
 
@@ -166,9 +179,7 @@ class BotApplication:
             )
         self.bot = Bot(settings.telegram_bot_token)
         bot = self.bot
-        publisher = TelegramChannelPublisher(
-            bot, settings.telegram_storage_channel_id, repository
-        )
+        publisher = TelegramChannelPublisher(bot, settings.telegram_storage_channel_id, repository)
         admin_ids = tuple(settings.telegram_admin_ids)
         reachability = AdminReachability(admin_ids)
         await reachability.refresh(bot)
@@ -199,6 +210,7 @@ class BotApplication:
                 claim_minutes=config.parser.claim_timeout_minutes,
                 cleanup_after_publish=config.publish.cleanup_temp_after_publish,
                 cleanup_after_reject=config.publish.cleanup_temp_after_reject,
+                dubbing_config=config.dubbing,
             )
         )
         await self.bot.set_my_commands(
