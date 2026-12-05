@@ -154,6 +154,18 @@ class FasterWhisperProvider:
                     words.append(Word(float(word.start), float(word.end), text))
         return Transcription(words=tuple(words), segments=tuple(quality))
 
+    async def detect_language(self, audio: Path) -> tuple[str, float] | None:
+        """Full-audio Whisper confirmation of the pre-moderation guess (S6-01)."""
+
+        return await asyncio.to_thread(self._detect_language, audio)
+
+    def _detect_language(self, audio: Path) -> tuple[str, float]:
+        samples = load_wav_samples(audio)
+        language, probability, _ = self._model(self.config.model).detect_language(  # type: ignore[attr-defined]
+            samples
+        )
+        return str(language), float(probability)
+
 
 def _optional_float(value: object) -> float | None:
     try:
@@ -356,10 +368,14 @@ class Transcriber:
         self.provider = provider or build_provider(config)
         self._logger = logging.getLogger(__name__)
 
-    async def transcribe(self, audio: Path) -> list[Word]:
+    async def transcribe(
+        self, audio: Path, *, language: str | None = None
+    ) -> list[Word]:
+        """`language` overrides the config default for this clip only (S6-01)."""
+
         started = time.monotonic()
         duration = wav_duration(audio)
-        transcription = await self._run(audio, self.config.model)
+        transcription = await self._run(audio, self.config.model, language)
         reasons = fallback_reasons(transcription, duration)
         late_start = starts_late(audio, transcription.words)
         if not reasons and not late_start:
@@ -391,7 +407,7 @@ class Transcriber:
             self._log_success(audio, self.config.model, words, started)
             return words
 
-        transcription = await self._run(audio, fallback_model)
+        transcription = await self._run(audio, fallback_model, language)
         reasons = fallback_reasons(transcription, duration)
         if reasons:
             # `no_speech_prob` врёт на клипах с громким игровым звуком: whisper
@@ -434,12 +450,14 @@ class Transcriber:
             },
         )
 
-    async def _run(self, audio: Path, model: str) -> Transcription:
+    async def _run(
+        self, audio: Path, model: str, language: str | None = None
+    ) -> Transcription:
         try:
             return await self.provider.transcribe(
                 audio,
                 model=model,
-                language=self.config.language,
+                language=language or self.config.language,
                 initial_prompt=self.config.initial_prompt,
                 word_timestamps=self.config.word_timestamps,
             )
@@ -449,6 +467,17 @@ class Transcriber:
             raise TranscriptionError(
                 f"{model} failed on {audio.name}: {str(exc) or exc.__class__.__name__}"
             ) from exc
+
+    async def detect_language(self, audio: Path) -> tuple[str, float] | None:
+        """Optional provider capability; stubs may not implement it."""
+
+        detector = getattr(self.provider, "detect_language", None)
+        if detector is None:
+            return None
+        detected = await detector(audio)
+        if not detected:
+            return None
+        return str(detected[0]), float(detected[1])
 
     def _log_success(
         self,
@@ -505,7 +534,31 @@ class TranscribeStep:
             self._log(clip_id, "transcribe_reused", started, words=len(words))
         else:
             audio = await self._ensure_audio(clip_id)
-            words = await self.transcriber.transcribe(audio)
+            # Язык клипа уже подтверждён по короткому фрагменту до модерации;
+            # жёсткий `"ru"` из конфига больше не навязывается EN-клипам.
+            expected = (clip.language or "").casefold().split("-", 1)[0]
+            words = await self.transcriber.transcribe(
+                audio, language=expected or None
+            )
+            if expected in {"ru", "en"}:
+                detected = await self.transcriber.detect_language(audio)
+                if detected is not None:
+                    actual = detected[0].casefold().split("-", 1)[0]
+                    if actual != expected:
+                        self._logger.error(
+                            "transcribe_language_mismatch",
+                            extra={
+                                "event": "transcribe_language_mismatch",
+                                "stage": "transcribing",
+                                "clip_id": clip_id,
+                                "expected": expected,
+                                "detected": actual,
+                                "probability": round(detected[1], 3),
+                            },
+                        )
+                        # Дубляж строится только на подтверждённом языке.
+                        await self.repository.transition(clip_id, ClipStatus.FAILED)
+                        return
             await self.repository.save_transcript(clip_id, words_to_json(words))
             self._log(clip_id, "transcribe_stored", started, words=len(words))
 

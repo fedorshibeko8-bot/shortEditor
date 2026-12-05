@@ -67,7 +67,9 @@
 
 ### 2.3. Статусы клипа в БД
 
-`new → sent_to_admin → approved → downloading → transcribing → rendering → sent_for_review → published | rejected | revision | failed`
+`new → sent_to_admin → approved → downloading → transcribing → dubbing → rendering → sent_for_review → published | rejected | revision | failed`
+
+`dubbing` — только для `en`-клипов, после перевода и TTS; `revision → dubbing` пересинтезирует затронутые сегменты (SPEC-DUBBING §7).
 
 - `revision` — возврат на переделку с комментарием/правкой админа; из него клип снова попадает в `rendering` (без повторной транскрипции, транскрипт сохраняется в БД).
 - `failed` — техническая ошибка; задача ретраится до 3 раз, затем уходит админу с текстом ошибки.
@@ -105,7 +107,7 @@
 
 ### 3.4. Транскрипция
 
-- faster-whisper, модель `medium` (fallback `large-v3`), язык `ru`, `word_timestamps=True`.
+- faster-whisper, модель `medium` (fallback `large-v3`), `word_timestamps=True`. Язык **на клипа**: до модерации он определяется по фрагменту аудио (`ru`/`en`, порог 0.35, U-12/D-059) и пишется в `clips.language`; после полной транскрипции Whisper подтверждает его, при расхождении клип уходит в `failed` до дубляжа. `transcribe.language` в конфиге — только значение по умолчанию.
 - Выход: список слов/сегментов с таймкодами `{start, end, text}`.
 - Транскрибация оформлена за интерфейсом `transcribe(audio) -> words[]` — допускает замену провайдера (например, Groq Whisper API) без изменения остального кода.
 - Качество ASR повышается детерминированно: `initial_prompt` со списком ников/игр/терминов и словарь замен (`glossary`) из конфига.

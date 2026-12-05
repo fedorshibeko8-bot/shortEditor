@@ -320,7 +320,7 @@ TRANSCRIBING → DUBBING → RENDERING → SENT_FOR_REVIEW
 - Для русского потока статус `DUBBING` пропускается: `TRANSCRIBING → RENDERING` остаётся.
 - Переделка EN-клипа с правкой текста идёт через `REVISION → DUBBING` (пересинтез затронутых сегментов), без правки текста — сразу `REVISION → RENDERING`.
 - Worker получает handler для `DUBBING`.
-- Схема БД: статус хранится текстом, миграция не обязательна; для метаданных добавить таблицу `dubs` (см. §7.4) миграцией v7.
+- Схема БД: статус хранится текстом, миграция не обязательна; для метаданных добавить таблицу `dubs` (см. §7.4) миграцией v8.
 
 ### 7.2. Новый модуль
 
@@ -373,7 +373,7 @@ class DubStep:
 }
 ```
 
-### 7.4. БД (миграция v7)
+### 7.4. БД (миграция v8)
 
 Таблица `dubs`:
 
@@ -520,7 +520,7 @@ dubbing:
 | **S6-01** | Языковая маршрутизация ru/en, конфиг, U-12/ADR, блоклист для EN | — | `parser/`, `core/config.py`, `docs/` |
 | **S6-02** | Переводчик EN→RU за интерфейсом, глоссарий, кэш, тесты | S6-01 | `pipeline/translation.py` |
 | **S6-03** | TTS за интерфейсом (Yandex основной, edge fallback, Silero опционально), посегментный синтез, ffprobe-длительность, определение пола | S6-01 | `pipeline/tts.py` |
-| **S6-04** | `DUBBING` статус, `DubStep`, подгонка atempo, сборка дорожки, миграция v7 | S6-02, S6-03 | `pipeline/dubbing.py`, `storage/`, `core/statuses.py`, `bot/app.py` |
+| **S6-04** | `DUBBING` статус, `DubStep`, подгонка atempo, сборка дорожки, миграция v8 | S6-02, S6-03 | `pipeline/dubbing.py`, `storage/`, `core/statuses.py`, `bot/app.py` |
 | **S6-05** | Сохранение игрового звука: ducking, loudnorm, микс, fallback | S6-04 | `pipeline/dubbing.py`, `pipeline/render.py` |
 | **S6-06** | Русские субтитры для EN: перевод, обычные строки без караоке, `.ass`, шаблон без изменений | S6-02, S3-05 | `pipeline/subtitles.py`, `pipeline/render.py` |
 | **S6-07** | E2E на живом EN-клипе, замер, `meta.json`, HANDOFF/README, ADR-финализация | S6-05, S6-06 | `tests/integration/`, `docs/` |

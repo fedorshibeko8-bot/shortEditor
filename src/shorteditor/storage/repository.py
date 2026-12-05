@@ -145,6 +145,8 @@ class ClipRecord:
     storage_message_id: int | None = None
     storage_file_id: str | None = None
     storage_url: str | None = None
+    # Язык, подтверждённый по речи до модерации (S6-01), не метка Twitch.
+    language: str | None = None
 
 
 @dataclass(frozen=True)
@@ -241,6 +243,7 @@ class ClipRepository:
             "duration_sec",
             "views",
             "created_at",
+            "language",
         }
         extra = set(fields) - allowed
         if extra:
@@ -369,7 +372,8 @@ class ClipRepository:
                 """
                 SELECT clip_id, status, clip_url, duration_sec, title, channel_login,
                        owner_id, owner_name, claim_deadline,
-                       storage_chat_id, storage_message_id, storage_file_id, storage_url
+                       storage_chat_id, storage_message_id, storage_file_id, storage_url,
+                       language
                 FROM clips
                 WHERE clip_id = ?
                 """,
@@ -392,6 +396,7 @@ class ClipRepository:
             storage_message_id=row[10],
             storage_file_id=row[11],
             storage_url=row[12],
+            language=row[13],
         )
 
     async def save_transcript(self, clip_id: str, payload: str) -> bool:

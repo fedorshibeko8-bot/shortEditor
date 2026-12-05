@@ -98,10 +98,13 @@ def test_config_defaults_match_example_values() -> None:
     expected.parser = config.parser.model_copy(
         update={
             "source": "html",
-            "languages": ["ru"],
+            "languages": ["ru", "en"],
             "browser_timeout_seconds": 30,
             "categories": ["Grand Theft Auto VI"],
         }
+    )
+    expected.dubbing = config.dubbing.model_copy(
+        update={"glossary": {"GTA": "ГТА", "streamer": "стример"}}
     )
     assert example == expected
 

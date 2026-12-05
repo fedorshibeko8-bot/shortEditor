@@ -196,7 +196,11 @@ class WebClipsClient:
         assert self._context is not None
 
         categories = self._categories(game_id, broadcaster_id)
-        language = self.config.languages[0] if self.config.languages else "unknown"
+        # Метка языка из UI — это фильтр выдачи, а не язык конкретного клипа:
+        # стрим с тегом ru может содержать английскую речь (и наоборот).
+        # Настоящий язык определяет AudioLanguageDetector по аудио (S6-01),
+        # поэтому в карточку осознанно пишем "unknown", а не languages[0].
+        language = "unknown"
         seen: set[str] = set()
         yielded = 0
         for target in categories:
