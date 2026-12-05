@@ -38,6 +38,7 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 | Тесты / lint | **457 passed** локально (Python 3.12 `.venv312`), Ruff без замечаний |
 | Схема БД | **v6** (`owner_id`, `owner_name`, `admin_claimed_at`, `claim_deadline`, таблица `clip_cards`) |
 | Docker-образ | **не пересобирался** в этой сессии: демон Docker не запущен |
+| Запуск бота | `start.bat` в корне: проверяет `.env`, создаёт `config.yaml` из шаблона при отсутствии, запускает `python -m shorteditor.bot` из `.venv312` |
 
 ## 3. Что добавлено в S3-07
 
