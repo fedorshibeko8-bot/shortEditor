@@ -42,6 +42,7 @@ from shorteditor.pipeline.cleanup import ClipCleaner
 from shorteditor.pipeline.download import DownloadStep, FfprobeProbe, YtDlpFetcher
 from shorteditor.pipeline.render import FfmpegRenderer, RenderStep, ReviewNotifier
 from shorteditor.pipeline.transcribe import Transcriber, TranscribeStep
+from shorteditor.pipeline.validation import RenderValidator
 from shorteditor.storage.database import initialize_database
 from shorteditor.storage.repository import ClipRepository
 from shorteditor.storage.telegram_publisher import TelegramChannelPublisher
@@ -125,6 +126,11 @@ class BotApplication:
             config.subtitles,
             downloads_directory=config.download.directory,
             review_notifier=review_notifier,
+            validator=(
+                RenderValidator(config.validation, config.render)
+                if config.validation.enabled
+                else None
+            ),
         )
         return {
             ClipStatus.APPROVED: download,

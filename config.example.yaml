@@ -152,6 +152,13 @@ render:
   crf_step: 4
   max_size_retries: 2
 
+validation:
+  enabled: true                # проверки перед отправкой админу
+  duration_tolerance_seconds: 0.5
+  ssim_threshold: 0.80         # ниже — исходник покропали/сдвинули
+  sample_percent: 25           # кадр берётся с четверти клипа
+  timeout_seconds: 120
+
 publish:
   provider: telegram
   key_template: "{yyyy}/{mm}/{dd}/{clip_id}.mp4"

@@ -9,7 +9,7 @@ import pytest
 
 from shorteditor.bot.notifications import TelegramReviewNotifier
 from shorteditor.core.config import RenderConfig, SubtitlesConfig
-from shorteditor.core.statuses import ClipStatus
+from shorteditor.core.statuses import ClipStatus, RenderStatus
 from shorteditor.pipeline.download import SOURCE_FILENAME
 from shorteditor.pipeline.render import (
     ASS_FILENAME,
@@ -32,6 +32,7 @@ from shorteditor.pipeline.render import (
 )
 from shorteditor.pipeline.text import TextOverrideError
 from shorteditor.pipeline.transcribe import TranscriptionError, Word, words_to_json
+from shorteditor.pipeline.validation import RenderValidationError, ValidationReport
 from shorteditor.storage.database import initialize_database
 from shorteditor.storage.repository import ClipRepository, RenderOptions
 
@@ -140,6 +141,7 @@ def make_step(
     *,
     render_config: RenderConfig | None = None,
     notifier: object | None = None,
+    validator: object | None = None,
 ) -> RenderStep:
     return RenderStep(
         repository,
@@ -148,6 +150,7 @@ def make_step(
         SubtitlesConfig(),
         downloads_directory=tmp_path / "downloads",
         review_notifier=notifier,  # type: ignore[arg-type]
+        validator=validator,  # type: ignore[arg-type]
     )
 
 
@@ -405,6 +408,85 @@ async def test_step_cleans_partial_output_on_render_failure(tmp_path: Path) -> N
 
     assert not (tmp_path / "rendered" / "clip-1" / RENDER_FILENAME).exists()
     assert await repository.get_status("clip-1") == ClipStatus.RENDERING
+
+
+class StubValidator:
+    """Stands in for `RenderValidator`; records what the step asked it to check."""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[Path, Path | None, float | None]] = []
+
+    async def __call__(
+        self,
+        path: Path,
+        *,
+        source: Path | None = None,
+        expected_duration: float | None = None,
+    ) -> ValidationReport:
+        self.calls.append((path, source, expected_duration))
+        if self.error is not None:
+            raise self.error
+        return ValidationReport(
+            width=1080,
+            height=1920,
+            duration_sec=2.4,
+            video_codec="h264",
+            audio_codec="aac",
+            ssim=0.97,
+        )
+
+
+@pytest.mark.asyncio
+async def test_step_records_validation_metrics(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    validator = StubValidator()
+
+    await make_step(repository, FakeRenderer(), tmp_path, validator=validator)("clip-1")
+
+    assert len(validator.calls) == 1
+    checked_path, checked_source, checked_duration = validator.calls[0]
+    assert checked_path.name == RENDER_FILENAME
+    assert checked_source is not None and checked_source.name == SOURCE_FILENAME
+    # The step forwards the clip duration; the validator falls back to the
+    # source file when it is missing, which is why None is acceptable here.
+    assert checked_duration is None
+
+    meta = json.loads((tmp_path / "rendered" / "clip-1" / "v1" / META_FILENAME).read_text("utf-8"))
+    assert meta["validation"]["ssim"] == pytest.approx(0.97)
+    assert meta["validation"]["video_codec"] == "h264"
+
+    record = await repository.latest_render("clip-1")
+    assert record is not None
+    assert (record.video_codec, record.audio_codec) == ("h264", "aac")
+    assert await repository.get_status("clip-1") == ClipStatus.SENT_FOR_REVIEW
+
+
+@pytest.mark.asyncio
+async def test_step_fails_render_version_when_validation_rejects(tmp_path: Path) -> None:
+    repository = await prepare_clip(tmp_path)
+    notifier = FakeNotifier()
+    validator = StubValidator(
+        error=RenderValidationError("render is 720x1280, expected 1080x1920")
+    )
+
+    with pytest.raises(RenderValidationError, match="720x1280"):
+        await make_step(
+            repository,
+            FakeRenderer(),
+            tmp_path,
+            notifier=notifier,
+            validator=validator,
+        )("clip-1")
+
+    # The admin never sees the bad file and the clip stays queued for a retry.
+    assert notifier.calls == []
+    assert await repository.get_status("clip-1") == ClipStatus.RENDERING
+    record = await repository.latest_render("clip-1")
+    assert record is not None
+    assert record.status is RenderStatus.FAILED
+    assert "720x1280" in (record.comment or "")
+    assert not (tmp_path / "rendered" / "clip-1" / "v1" / RENDER_FILENAME).exists()
 
 
 @pytest.mark.asyncio

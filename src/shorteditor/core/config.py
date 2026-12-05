@@ -296,6 +296,24 @@ class RenderConfig(BaseModel):
         return value
 
 
+class ValidationConfig(BaseModel):
+    """Post-render checks: geometry, codecs, duration and «not cropped» SSIM."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    # Допуск на длительность: контейнер и последний кадр дают расхождение
+    # в сотые доли секунды, 0.5 с — с запасом на округление ffprobe.
+    duration_tolerance_seconds: float = Field(default=0.5, ge=0.05, le=5)
+    # SSIM между кадром исходника и соответствующим местом рендера. На живых
+    # рендерах совпадение даёт ~0.98, а сравнение с размытым фоном — ~0.66,
+    # поэтому 0.80 отделяет «не покропали» от «покропали/сдвинули».
+    ssim_threshold: float = Field(default=0.80, ge=0.1, le=1.0)
+    # Кадр берётся не с нуля: первый кадр часто чёрный или затемнённый.
+    sample_percent: int = Field(default=25, ge=1, le=90)
+    timeout_seconds: float = Field(default=120, ge=10)
+
+
 class PublishConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -335,6 +353,7 @@ class AppConfig(BaseModel):
     transcribe: TranscribeConfig = Field(default_factory=TranscribeConfig)
     subtitles: SubtitlesConfig = Field(default_factory=SubtitlesConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)
+    validation: ValidationConfig = Field(default_factory=ValidationConfig)
     publish: PublishConfig = Field(default_factory=PublishConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)

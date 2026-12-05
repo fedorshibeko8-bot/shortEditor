@@ -48,7 +48,7 @@ Twitch Helix ──► parser ──► SQLite (new)
 - `normalize(words) -> words` — опциональная LLM-нормализация текста (этап 5), сохраняет число слов.
 - `download(clip) -> Path`, `render(clip, words, options) -> Path`, `publish(path, meta) -> str` — шаги конвейера, каждый идемпотентен и ретраится.
 - `ClipRepository` — единственный способ менять статус клипа; переходы валидируются машиной статусов.
-- `validate(rendered: Path) -> None` — проверки ffprobe/SSIM.
+- `validate(rendered: Path, source: Path) -> ValidationReport` — ffprobe-проверки (размер, кодеки, аудиодорожка, длительность) и SSIM «исходник не покроплен» (`pipeline/validation.py`).
 - `fit_size(path) -> Path` — ступенчатый crf.
 - `translate(segments, glossary) -> segments` — перевод с сохранением `start`/`end` (этап 6).
 - `synthesize(text, voice) -> audio` — TTS по сегментам; провайдер подменяем (Yandex | edge | Silero).
