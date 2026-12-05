@@ -24,7 +24,7 @@ Printer = Callable[[str], None]
 
 @dataclass(frozen=True)
 class DemoOptions:
-    """Everything the offline run needs; no Telegram token, no R2 keys."""
+    """Everything the offline run needs: no Telegram token and no external keys."""
 
     input_video: Path = Path("data/demo/sample.mp4")
     workdir: Path = Path("data/demo")
@@ -158,7 +158,7 @@ async def run_demo(
         decision = _read_decision(options.decision, prompt)
         if decision == "publish":
             outcome = await review_logic.publish_clip(repository, clip_id)
-            printer(f"[4/4] публикация: {outcome.value} (R2 появится в S4-01)")
+            printer(f"[4/4] публикация: {outcome.value} (офлайн-демо: канал не трогаем)")
             break
         if decision == "reject":
             outcome = await review_logic.reject_clip(
