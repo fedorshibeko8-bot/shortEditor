@@ -26,7 +26,7 @@ from shorteditor.bot.cards import (
     parse_take_callback,
 )
 from shorteditor.bot.filters import filters_command_response
-from shorteditor.core.config import ConfigManager, SubtitlesConfig
+from shorteditor.core.config import ConfigManager, DubbingConfig, SubtitlesConfig
 from shorteditor.core.statuses import ClipStatus, InvalidStatusTransitionError
 from shorteditor.pipeline.cleanup import ClipCleaner
 from shorteditor.pipeline.text import TextOverrideError
@@ -155,6 +155,7 @@ def create_handlers(
     claim_minutes: int = 10,
     cleanup_after_publish: bool = True,
     cleanup_after_reject: bool = True,
+    dubbing_config: DubbingConfig | None = None,
 ) -> Router:
     router = Router(name="bot")
     clip_repository = repository or ClipRepository(database_path)
@@ -617,6 +618,7 @@ def create_handlers(
                 clip_id,
                 comment="revision_requested",
                 actor_id=user.id if user is not None else None,
+                dubbing=dubbing_config,
             )
             await _finish_review(
                 query,

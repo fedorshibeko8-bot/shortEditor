@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from enum import Enum
 
-from shorteditor.core.config import SubtitlesConfig
+from shorteditor.core.config import DubbingConfig, SubtitlesConfig
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.pipeline.cleanup import ClipCleaner
 from shorteditor.pipeline.render import build_lines
@@ -246,21 +246,33 @@ async def request_revision(
     *,
     comment: str | None = None,
     actor_id: int | None = None,
+    dubbing: DubbingConfig | None = None,
 ) -> ReviewOutcome:
-    """«Перерендерить»: queue `rendering` with the saved overrides, no new ASR."""
+    """«Перерендерить»: queue `rendering` (or `dubbing`) with saved overrides."""
     clip = await repository.get_clip(clip_id)
     if clip is None:
         return ReviewOutcome.NOT_FOUND
     if actor_id is not None and clip.owner_id is not None and clip.owner_id != actor_id:
         return ReviewOutcome.NOT_OWNER
     status = clip.status
-    if status is ClipStatus.RENDERING:
+    if status in {ClipStatus.RENDERING, ClipStatus.DUBBING}:
         return ReviewOutcome.ALREADY_PROCESSED
     if status is not ClipStatus.SENT_FOR_REVIEW:
         return ReviewOutcome.INVALID_STATE
 
     options = await load_options(repository, clip_id)
-    changed = await repository.request_revision(clip_id, options=options, comment=comment)
+    language = (clip.language or "").casefold().split("-", 1)[0]
+    target = ClipStatus.RENDERING
+    if (
+        dubbing is not None
+        and dubbing.enabled
+        and language in dubbing.source_languages
+        and language != dubbing.target_language
+    ):
+        target = ClipStatus.DUBBING
+    changed = await repository.request_revision(
+        clip_id, options=options, comment=comment, target=target
+    )
     if not changed:
         return ReviewOutcome.INVALID_STATE
     return ReviewOutcome.APPLIED

@@ -4,9 +4,9 @@ from pathlib import Path
 
 import aiosqlite
 
-# v7: `clips.language` (S6-01). Следующая версия, зарезервированная под таблицу
-# `dubs` (S6-04), — v8: так миграция дубляжа не конфликтует с уже применённой.
-SCHEMA_VERSION = 7
+# v7: `clips.language` (S6-01). v8: таблица `dubs` с составным PRIMARY KEY
+# (clip_id, version) — переделка создаёт новую версию, не затирая прежнюю.
+SCHEMA_VERSION = 8
 
 
 async def initialize_database(database_path: str | Path) -> None:
@@ -157,9 +157,7 @@ async def initialize_database(database_path: str | Path) -> None:
             )
             """
         )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_events_clip_id ON events(clip_id, id)"
-        )
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_events_clip_id ON events(clip_id, id)")
 
         await db.execute(
             "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
@@ -216,12 +214,31 @@ async def initialize_database(database_path: str | Path) -> None:
             )
         if current_version < 6:
             # v6 добавил claims и `clip_cards` (создаются безусловно выше).
-            await db.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (6)"
-            )
+            await db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (6)")
         if current_version < 7:
             # v7 добавил `clips.language` через ALTER-цикл выше.
+            await db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (7)")
+        if current_version < 8:
             await db.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (7)"
+                """
+                CREATE TABLE IF NOT EXISTS dubs (
+                    clip_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    source_language TEXT,
+                    target_language TEXT,
+                    tts_provider TEXT,
+                    voice TEXT,
+                    voice_gender TEXT,
+                    translation_path TEXT,
+                    audio_path TEXT,
+                    metrics_json TEXT,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    PRIMARY KEY (clip_id, version),
+                    FOREIGN KEY (clip_id) REFERENCES clips(clip_id) ON DELETE CASCADE
+                )
+                """
             )
+            await db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (8)")
         await db.commit()
