@@ -140,8 +140,10 @@ class ClipRecord:
     owner_id: int | None = None
     owner_name: str | None = None
     claim_deadline: str | None = None
-    # Ссылка на сообщение в канале-хранилище (`https://t.me/c/...`), появляется
-    # после публикации; нужна уведомлению «опубликовано» (S4-03).
+    # Поля сообщения в канале-хранилище после публикации (SPEC §3.8, S4-01/03).
+    storage_chat_id: int | None = None
+    storage_message_id: int | None = None
+    storage_file_id: str | None = None
     storage_url: str | None = None
 
 
@@ -366,7 +368,8 @@ class ClipRepository:
             cursor = await db.execute(
                 """
                 SELECT clip_id, status, clip_url, duration_sec, title, channel_login,
-                       owner_id, owner_name, claim_deadline, storage_url
+                       owner_id, owner_name, claim_deadline,
+                       storage_chat_id, storage_message_id, storage_file_id, storage_url
                 FROM clips
                 WHERE clip_id = ?
                 """,
@@ -385,7 +388,10 @@ class ClipRepository:
             owner_id=row[6],
             owner_name=row[7],
             claim_deadline=row[8],
-            storage_url=row[9],
+            storage_chat_id=row[9],
+            storage_message_id=row[10],
+            storage_file_id=row[11],
+            storage_url=row[12],
         )
 
     async def save_transcript(self, clip_id: str, payload: str) -> bool:

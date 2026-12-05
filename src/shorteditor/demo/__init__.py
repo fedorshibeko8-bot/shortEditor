@@ -1,4 +1,4 @@
-"""Offline demo harness: run the whole pipeline on this machine without Telegram/R2.
+"""Offline demo harness: run the whole pipeline locally without Telegram/Twitch.
 
 Every stub in this package replaces exactly one external dependency and is used
 only by `scripts/demo_run.py` — production code paths stay untouched.

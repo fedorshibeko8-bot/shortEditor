@@ -1,4 +1,4 @@
-"""Offline demo: run one clip end-to-end without Telegram, Twitch or R2.
+"""Offline demo: run one clip end-to-end without Telegram or Twitch.
 
 Usage:
     python scripts/demo_run.py                      # генерирует тестовый клип и спрашивает решение
