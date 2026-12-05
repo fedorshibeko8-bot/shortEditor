@@ -22,7 +22,7 @@ Twitch Helix ──► parser ──► SQLite (new)
                         bot / модерация №2
                              │ publish
                              ▼
-                      storage/r2 (+ meta.json) ─► published → cleanup
+                      storage/telegram_publisher ─► published → cleanup
 ```
 
 ## Модули
@@ -31,13 +31,13 @@ Twitch Helix ──► parser ──► SQLite (new)
 |---|---|---|
 | `src/shorteditor/core/` | Загрузка `.env`/`config.yaml`, логирование, машина статусов, планировщик, лимиты и ретраи, диск-гард | Telegram, Twitch, ffmpeg |
 | `src/shorteditor/core/scheduler.py` | Планировщик джоб, advisory-lock, без внешних брокеров | Telegram, Twitch, ffmpeg |
-| `src/shorteditor/parser/` | Twitch Helix клиент, применение фильтров, дедуп по `clip_id`, формирование кандидатов | Рендер, R2 |
+| `src/shorteditor/parser/` | Twitch Helix клиент, применение фильтров, дедуп по `clip_id`, формирование кандидатов | Рендер, публикация |
 | `src/shorteditor/bot/` | aiogram 3: middleware «только админ», хендлеры `/start`, `/status`, `/filters`, карточки и кнопки, уведомления | Прямые вызовы ffmpeg/yt-dlp |
 | `src/shorteditor/bot/keyboards/` | Inline-клавиатуры модерации | Бизнес-логика |
 | `src/shorteditor/bot/handlers/` | Обработка callback'ов и команд, постановка задач в БД | Тяжёлая работа в обработчике |
 | `src/shorteditor/pipeline/` | Оркестрация шагов: download, audio, transcribe, subtitles, render, publish; ретраи на шаг | Telegram-разметка |
 | `src/shorteditor/pipeline/translation.py`, `tts.py`, `dubbing.py` | **Планируется (этап 6):** перевод сегментов EN→RU, TTS по сегментам, сборка русской дорожки и ducking | Telegram-разметка |
-| `src/shorteditor/storage/` | SQLite (aiosqlite) репозитории и схема; R2-клиент (boto3) | Бизнес-правила модерации |
+| `src/shorteditor/storage/` | SQLite (aiosqlite) репозитории и схема; `telegram_publisher` — мастер документом в приватный канал | Бизнес-правила модерации |
 | `tests/` | unit (чистая логика: фильтры, разбивка строк, генератор .ass, статусы) и integration (конвейер с замоканными внешними API) | — |
 | `docker/` | Dockerfile (python + ffmpeg + шрифты Montserrat/Inter), entrypoint | — |
 | `scripts/` | Служебные скрипты: миграции, бэкап БД, ручной прогон одного клипа | — |
@@ -46,7 +46,7 @@ Twitch Helix ──► parser ──► SQLite (new)
 
 - `transcribe(audio_path) -> list[Word]` — провайдер ASR подменяем (`faster-whisper` | `groq`).
 - `normalize(words) -> words` — опциональная LLM-нормализация текста (этап 5), сохраняет число слов.
-- `download(clip) -> Path`, `render(clip, words, options) -> Path`, `publish(path, meta) -> str` — шаги конвейера, каждый идемпотентен и ретраится.
+- `download(clip) -> Path`, `render(clip, words, options) -> Path`, `publish(clip_id) -> Publication` — шаги конвейера, каждый идемпотентен и ретраится (`publish` — мастер документом в приватный канал).
 - `ClipRepository` — единственный способ менять статус клипа; переходы валидируются машиной статусов.
 - `validate(rendered: Path, source: Path) -> ValidationReport` — ffprobe-проверки (размер, кодеки, аудиодорожка, длительность) и SSIM «исходник не покроплен» (`pipeline/validation.py`).
 - `fit_size(path) -> Path` — ступенчатый crf.

@@ -160,12 +160,9 @@ validation:
   timeout_seconds: 120
 
 publish:
-  provider: telegram
-  key_template: "{yyyy}/{mm}/{dd}/{clip_id}.mp4"
-  meta_template: "{yyyy}/{mm}/{dd}/{clip_id}.meta.json"
+  provider: telegram          # мастер уходит документом в приватный канал (D-045), R2 не используется
   cleanup_temp_after_publish: true
   cleanup_temp_after_reject: true
-  retention_days: 180
 
 notifications:
   daily_digest_at: "21:00"
