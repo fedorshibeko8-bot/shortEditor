@@ -24,6 +24,7 @@ class RenderStatus(str, Enum):
 
     RENDERING = "rendering"
     RENDERED = "rendered"
+    FAILED = "failed"
     AWAITING_REVIEW = "awaiting_review"
     PUBLISHED = "published"
     REJECTED = "rejected"

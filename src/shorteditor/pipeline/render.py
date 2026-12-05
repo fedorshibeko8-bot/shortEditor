@@ -15,6 +15,11 @@ from shorteditor.pipeline.download import SOURCE_FILENAME, CommandResult, run_co
 from shorteditor.pipeline.subtitles import build_ass, write_ass
 from shorteditor.pipeline.text import SubtitleLine, override_lines, postprocess
 from shorteditor.pipeline.transcribe import Word, words_from_json
+from shorteditor.pipeline.validation import (
+    RenderValidationError,
+    RenderValidator,
+    ValidationReport,
+)
 from shorteditor.storage.repository import ClipRepository, RenderOptions, RenderRecord
 
 RENDER_FILENAME = "render.mp4"
@@ -114,9 +119,10 @@ def build_render_meta(
     hook_text: str | None,
     fit: FitOutcome,
     config: RenderConfig,
+    validation: ValidationReport | None = None,
 ) -> dict[str, object]:
     """Render sidecar payload: the `render` block of the §3.8 schema."""
-    return {
+    payload: dict[str, object] = {
         "schema_version": META_SCHEMA_VERSION,
         "clip_id": clip_id,
         "clip_url": clip_url,
@@ -142,6 +148,9 @@ def build_render_meta(
         },
         "created_at": utc_timestamp(),
     }
+    if validation is not None:
+        payload["validation"] = validation.as_meta()
+    return payload
 
 
 def effective_subtitles_config(
@@ -503,6 +512,7 @@ class RenderStep:
         *,
         downloads_directory: str | Path,
         review_notifier: ReviewNotifier | None = None,
+        validator: RenderValidator | None = None,
     ) -> None:
         self.repository = repository
         self.renderer = renderer
@@ -510,6 +520,7 @@ class RenderStep:
         self.subtitles_config = subtitles_config
         self.downloads_directory = Path(downloads_directory)
         self.review_notifier = review_notifier
+        self.validator = validator
         self._logger = logging.getLogger(__name__)
 
     async def __call__(self, clip_id: str) -> None:
@@ -614,12 +625,22 @@ class RenderStep:
 
         fps = resolve_fps(source_info.fps, self.render_config)
         output = workdir / RENDER_FILENAME
+        report: ValidationReport | None = None
         try:
             await self.renderer.render(source, output, fps=fps)
             fit = await self._fit_size(output)
             output = fit.path
-        except Exception:
+            if self.validator is not None:
+                report = await self.validator(
+                    output,
+                    source=source,
+                    expected_duration=duration_sec,
+                )
+        except Exception as exc:
             output.unlink(missing_ok=True)
+            (workdir / RENDER_FILENAME).unlink(missing_ok=True)
+            if isinstance(exc, RenderValidationError):
+                await self.repository.fail_render(clip_id, version, str(exc))
             raise
 
         if not output.is_file() or fit.size_bytes == 0:
@@ -640,6 +661,8 @@ class RenderStep:
             crf=fit.crf,
             subtitles_mode=subtitles_config.mode,
             hook_text=hook_text,
+            video_codec=None if report is None else report.video_codec,
+            audio_codec=None if report is None else report.audio_codec,
         )
         write_render_meta(
             workdir / META_FILENAME,
@@ -654,6 +677,7 @@ class RenderStep:
                 hook_text=hook_text,
                 fit=fit,
                 config=self.render_config,
+                validation=report,
             ),
         )
         self._logger.info(

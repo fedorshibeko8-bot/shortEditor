@@ -134,11 +134,13 @@ class RenderRecord:
     subtitles_mode: str | None
     hook_text: str | None
     comment: str | None
+    video_codec: str | None = None
+    audio_codec: str | None = None
 
 
 _RENDER_COLUMNS = (
     "clip_id, version, status, file_path, width, height, fps, duration_sec, "
-    "size_bytes, crf, subtitles_mode, hook_text, comment"
+    "size_bytes, crf, subtitles_mode, hook_text, comment, video_codec, audio_codec"
 )
 
 
@@ -157,6 +159,8 @@ def _render_record(row: tuple[Any, ...]) -> RenderRecord:
         subtitles_mode=row[10],
         hook_text=row[11],
         comment=row[12],
+        video_codec=row[13],
+        audio_codec=row[14],
     )
 
 
@@ -1212,6 +1216,8 @@ class ClipRepository:
         crf: int,
         subtitles_mode: str,
         hook_text: str | None,
+        video_codec: str | None = None,
+        audio_codec: str | None = None,
     ) -> bool:
         """Record a finished render version so it can be delivered or re-used."""
         async with aiosqlite.connect(self.database_path) as db:
@@ -1220,7 +1226,9 @@ class ClipRepository:
                 UPDATE renders
                 SET status = ?, file_path = ?, width = ?, height = ?, fps = ?,
                     duration_sec = ?, size_bytes = ?, crf = ?,
-                    subtitles_mode = ?, hook_text = ?
+                    subtitles_mode = ?, hook_text = ?,
+                    video_codec = COALESCE(?, video_codec),
+                    audio_codec = COALESCE(?, audio_codec)
                 WHERE clip_id = ? AND version = ?
                 """,
                 (
@@ -1234,9 +1242,21 @@ class ClipRepository:
                     crf,
                     subtitles_mode,
                     hook_text,
+                    video_codec,
+                    audio_codec,
                     clip_id,
                     version,
                 ),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def fail_render(self, clip_id: str, version: int, comment: str) -> bool:
+        """Mark a version as failed so it is never reused or delivered."""
+        async with aiosqlite.connect(self.database_path) as db:
+            cursor = await db.execute(
+                "UPDATE renders SET status = ?, comment = ? WHERE clip_id = ? AND version = ?",
+                (RenderStatus.FAILED.value, comment, clip_id, version),
             )
             await db.commit()
             return cursor.rowcount == 1
