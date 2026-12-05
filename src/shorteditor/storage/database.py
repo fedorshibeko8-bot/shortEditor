@@ -13,7 +13,12 @@ async def initialize_database(database_path: str | Path) -> None:
 
     async with aiosqlite.connect(path) as db:
         await db.execute("PRAGMA foreign_keys = ON")
-        await db.execute("PRAGMA journal_mode = WAL")
+        # Rollback journal, not WAL: on Windows two connections opening at the
+        # same moment race to recreate `-shm` after the last connection closed,
+        # and the loser gets SQLITE_READONLY ("attempt to write a readonly
+        # database"). The database is a few hundred kilobytes with millisecond
+        # writes, so WAL buys nothing here — see D-061.
+        await db.execute("PRAGMA journal_mode = DELETE")
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS schema_migrations (

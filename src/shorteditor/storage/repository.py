@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from collections.abc import Iterable
@@ -12,6 +13,27 @@ from typing import Any
 import aiosqlite
 
 from shorteditor.core.statuses import ClipStatus, RenderStatus, assert_transition
+
+
+async def begin_immediate(db: aiosqlite.Connection, *, attempts: int = 3) -> None:
+    """`BEGIN IMMEDIATE` with a retry for the WAL shared-memory race.
+
+    In WAL mode SQLite deletes `-wal`/`-shm` when the last connection closes.
+    Two connections opening at the same moment can race to recreate the shared
+    memory file, and the loser gets `SQLITE_READONLY` ("attempt to write a
+    readonly database") instead of `SQLITE_BUSY`. The condition is transient,
+    so a short backoff is enough; anything else is re-raised immediately.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            await db.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            transient = "readonly" in message or "locked" in message
+            if not transient or attempt == attempts:
+                raise
+            await asyncio.sleep(0.05 * attempt)
 
 
 @dataclass(frozen=True)
@@ -332,7 +354,7 @@ class ClipRepository:
     ) -> bool:
         target_status = ClipStatus(target)
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 "SELECT status FROM clips WHERE clip_id = ?",
                 (clip_id,),
@@ -395,7 +417,7 @@ class ClipRepository:
     ) -> bool:
         """Attach a sent moderation card to a new clip and mark it for review."""
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 "SELECT status FROM clips WHERE clip_id = ?",
                 (clip_id,),
@@ -525,7 +547,7 @@ class ClipRepository:
         if ttl_minutes < 1:
             raise ValueError("ttl_minutes must be at least 1")
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             # Просроченный claim этого админа не должен блокировать новый:
             # фоновый скан может ещё не успеть его снять.
             await db.execute(
@@ -689,7 +711,7 @@ class ClipRepository:
             raise ValueError("limit must be at least 1")
         expired: list[ClaimedClip] = []
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 """
                 SELECT clip_id, status, owner_id, owner_name, title
@@ -825,7 +847,7 @@ class ClipRepository:
         if target_status not in {ClipStatus.APPROVED, ClipStatus.REJECTED}:
             raise ValueError(f"unsupported decision target: {target_status.value}")
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 """
                 SELECT status, owner_id, owner_name
@@ -908,7 +930,7 @@ class ClipRepository:
 
         expired: list[ExpiredCandidate] = []
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 """
                 SELECT clip_id, card_chat_id, card_message_id, card_caption
@@ -980,7 +1002,7 @@ class ClipRepository:
         if claim_ttl_minutes < 1:
             raise ValueError("claim_ttl_minutes must be at least 1")
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 """
                 UPDATE clips
@@ -1007,7 +1029,7 @@ class ClipRepository:
         placeholders = ", ".join("?" for _ in statuses)
         values: tuple[Any, ...] = tuple(status.value for status in statuses)
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             await db.execute(
                 """
                 UPDATE clips
@@ -1059,7 +1081,7 @@ class ClipRepository:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 """
                 SELECT status, attempt_count
@@ -1121,7 +1143,7 @@ class ClipRepository:
 
     async def release_claim(self, clip_id: str, worker_claim: str) -> bool:
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 """
                 UPDATE clips
@@ -1174,7 +1196,7 @@ class ClipRepository:
     async def begin_render(self, clip_id: str) -> RenderRecord:
         """Open a new render version for the clip."""
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 "SELECT COALESCE(MAX(version), 0) FROM renders WHERE clip_id = ?",
                 (clip_id,),
@@ -1303,7 +1325,7 @@ class ClipRepository:
             raise ValueError(f"unsupported review target: {target_status.value}")
 
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 "SELECT status FROM clips WHERE clip_id = ?",
                 (clip_id,),
@@ -1405,7 +1427,7 @@ class ClipRepository:
         crash can never leave the clip in `revision`, which no worker step owns.
         """
         async with aiosqlite.connect(self.database_path) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await begin_immediate(db)
             cursor = await db.execute(
                 "SELECT status FROM clips WHERE clip_id = ?",
                 (clip_id,),

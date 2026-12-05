@@ -10,6 +10,20 @@ from shorteditor.storage.repository import ClipRepository
 
 
 @pytest.mark.asyncio
+async def test_database_uses_rollback_journal(tmp_path: Path) -> None:
+    # WAL on Windows loses the `-shm` race between two connections and reports
+    # "attempt to write a readonly database"; see D-061.
+    db_path = tmp_path / "shorteditor.db"
+    await initialize_database(db_path)
+
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute("PRAGMA journal_mode")
+        row = await cursor.fetchone()
+
+    assert row is not None and row[0].lower() == "delete"
+
+
+@pytest.mark.asyncio
 async def test_idempotent_migration_creates_tables_and_ttl_index(tmp_path: Path) -> None:
     db_path = tmp_path / "shorteditor.db"
     await initialize_database(db_path)
