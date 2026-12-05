@@ -165,18 +165,24 @@ async def test_full_cycle_ends_as_a_document_in_the_channel(tmp_path: Path) -> N
     assert elapsed < 15 * 60  # SPEC §1.2: ≤ 15 min per clip
 
 
-class CrashingOnceRenderer:
-    """Simulates a process dying in the middle of the first render."""
+class FailUntilRestartRenderer:
+    """Simulates a process dying in the middle of a render.
+
+    Every attempt fails until the test explicitly allows success — otherwise a
+    fast worker can retry and finish before it is stopped, which makes the
+    restart check racy (CI caught exactly that).
+    """
 
     def __init__(self) -> None:
         self.calls = 0
+        self.allow_success = False
 
     async def probe(self, source: Path) -> object:
         return SimpleNamespace(fps=30.0, width=1920, height=1080)
 
     async def render(self, source: Path, output: Path, *, fps: int | None) -> Path:
         self.calls += 1
-        if self.calls == 1:
+        if not self.allow_success:
             raise RuntimeError("simulated process death")
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b"rendered")
@@ -230,7 +236,7 @@ async def test_worker_restart_inside_a_render_does_not_lose_the_clip(
     source.parent.mkdir(parents=True, exist_ok=True)
     source.write_bytes(b"source")
 
-    renderer = CrashingOnceRenderer()
+    renderer = FailUntilRestartRenderer()
     step = RenderStep(
         repository,
         renderer,  # type: ignore[arg-type]
@@ -245,14 +251,14 @@ async def test_worker_restart_inside_a_render_does_not_lose_the_clip(
     }
     statuses = [ClipStatus.RENDERING, ClipStatus.SENT_FOR_REVIEW]
 
-    async def run_worker() -> tuple[Worker, asyncio.Task[None]]:
+    async def run_worker(*, max_attempts: int) -> tuple[Worker, asyncio.Task[None]]:
         worker = Worker(
             repository,
             statuses,
             handlers,  # type: ignore[arg-type]
             poll_interval_seconds=0.01,
             claim_ttl_minutes=10,
-            max_attempts=3,
+            max_attempts=max_attempts,
             notifier=NoopNotifier(),  # type: ignore[arg-type]
         )
         return worker, asyncio.create_task(worker.run())
@@ -260,13 +266,16 @@ async def test_worker_restart_inside_a_render_does_not_lose_the_clip(
     async def reached_review() -> bool:
         return await repository.get_status(clip_id) is ClipStatus.SENT_FOR_REVIEW
 
-    first, first_task = await run_worker()
+    # First process: repeated attempts all fail, so it cannot accidentally
+    # finish between "stop" and "restart" on a fast machine.
+    first, first_task = await run_worker(max_attempts=100)
     await until(lambda: asyncio.sleep(0, result=renderer.calls >= 1))
     first.stop()
     await asyncio.wait_for(first_task, timeout=5)
     assert await repository.get_status(clip_id) is ClipStatus.RENDERING
 
-    second, second_task = await run_worker()
+    renderer.allow_success = True
+    second, second_task = await run_worker(max_attempts=3)
     try:
         await until(reached_review)
         assert renderer.calls >= 2
