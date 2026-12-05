@@ -36,6 +36,7 @@ Twitch Helix ──► parser ──► SQLite (new)
 | `src/shorteditor/bot/keyboards/` | Inline-клавиатуры модерации | Бизнес-логика |
 | `src/shorteditor/bot/handlers/` | Обработка callback'ов и команд, постановка задач в БД | Тяжёлая работа в обработчике |
 | `src/shorteditor/pipeline/` | Оркестрация шагов: download, audio, transcribe, subtitles, render, publish; ретраи на шаг | Telegram-разметка |
+| `src/shorteditor/pipeline/translation.py`, `tts.py`, `dubbing.py` | **Планируется (этап 6):** перевод сегментов EN→RU, TTS по сегментам, сборка русской дорожки и ducking | Telegram-разметка |
 | `src/shorteditor/storage/` | SQLite (aiosqlite) репозитории и схема; R2-клиент (boto3) | Бизнес-правила модерации |
 | `tests/` | unit (чистая логика: фильтры, разбивка строк, генератор .ass, статусы) и integration (конвейер с замоканными внешними API) | — |
 | `docker/` | Dockerfile (python + ffmpeg + шрифты Montserrat/Inter), entrypoint | — |
@@ -49,6 +50,9 @@ Twitch Helix ──► parser ──► SQLite (new)
 - `ClipRepository` — единственный способ менять статус клипа; переходы валидируются машиной статусов.
 - `validate(rendered: Path) -> None` — проверки ffprobe/SSIM.
 - `fit_size(path) -> Path` — ступенчатый crf.
+- `translate(segments, glossary) -> segments` — перевод с сохранением `start`/`end` (этап 6).
+- `synthesize(text, voice) -> audio` — TTS по сегментам; провайдер подменяем (Yandex | edge | Silero).
+- `dub(clip, transcript) -> Path` — сборка русской дорожки и ducking оригинала (этап 6).
 
 ## Инварианты
 

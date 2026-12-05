@@ -4,7 +4,7 @@
 Правила ведения — в `AGENTS.md` §3–§5. Здесь только статусы и факты; обсуждения — в `docs/DECISIONS.md`.
 
 **Легенда статусов:** `todo` · `in_progress` · `blocked` · `review` · `done`
-**Последнее обновление:** 2026-12-04 · S3-09 закрыта: порог 45 МБ стал единым для рендера и отправки, размер и финальный `crf` пишутся в `meta.json`. 457 тестов зелёные; следующие задачи — S3-10 (валидация рендера) и S4-01 (публикация в R2).
+**Последнее обновление:** 2026-12-05 · принято ТЗ-дополнение по англоязычным клипам (`docs/SPEC-DUBBING.md`), U-12 и ADR D-058; заведены задачи S6-01…S6-07. Текущий приоритет — S3-10 (валидация рендера) и S3-08 (ошибки конвейера), затем S6-01.
 
 ---
 
@@ -18,7 +18,8 @@
 | 3. Конвейер | 11 | 9 | 0 | 0 | 2 |
 | 4. Публикация | 4 | 1 | 0 | 0 | 3 |
 | 5. Доработки | 4 | 0 | 0 | 0 | 4 |
-| **Итого** | **42** | **33** | **0** | **0** | **9** |
+| 6. Локализация EN→RU | 7 | 0 | 0 | 0 | 7 |
+| **Итого** | **49** | **33** | **0** | **0** | **16** |
 
 ---
 
@@ -502,6 +503,115 @@
 
 ---
 
+## Этап 6 · Локализация англоязычных клипов (EN→RU)
+
+Полное ТЗ: `docs/SPEC-DUBBING.md`. Уточнение: U-12. Решение: D-058.
+Порядок: сначала S6-01, затем параллельно S6-02/S6-03, дальше S6-04 → S6-05/S6-06 → S6-07.
+
+### S6-01 · Языковая маршрутизация ru/en и конфиг дубляжа
+- status: todo
+- owner: —
+- depends on: —
+- area: `src/shorteditor/parser/`, `src/shorteditor/core/config.py`, `config.example.yaml`, `docs/`
+- acceptance:
+  - [ ] `parser.languages: ["ru", "en"]`, одно окно `parser.lookback_hours: 168`; другие языки отклоняются с `language_audio:<lang>:<prob>`
+  - [ ] `en`-клип доходит до карточки, `ru`-клип идёт старым путём без изменений
+  - [ ] блоклист заголовков работает для английских названий (отдельные правила/подстроки), ложных срабатываний на RU нет
+  - [ ] в логе тика есть разбивка `ru` / `en` / `other`
+  - [ ] конфиг `dubbing.*` с валидацией: `enabled`, `source_languages`, `target_language`, `tts.provider`, `tts.fallback_provider`, `translation.provider`, `voice.*`, `audio.duck_db`
+  - [ ] секреты (`YANDEX_TTS_API_KEY` и др.) только в `.env`, в `config.example.yaml` — пустые/дефолтные значения
+  - [ ] unit-тесты маршрутизации и валидации конфига; pytest/Ruff зелёные
+
+### S6-02 · Переводчик EN→RU за интерфейсом
+- status: todo
+- owner: —
+- depends on: S6-01
+- area: `src/shorteditor/pipeline/translation.py`, `tests/unit/`
+- acceptance:
+  - [ ] протокол `Translator.translate(segments, source_language, target_language, glossary, max_chars)` сохраняет `start`/`end` и число сегментов
+  - [ ] локальная реализация на CTranslate2 `Helsinki-NLP/opus-mt-en-ru` int8; модель не грузится, пока перевод не нужен
+  - [ ] глоссарий из `dubbing.glossary` применяется до/после перевода, версия глоссария входит в ключ кэша
+  - [ ] кэш `data/dubbing/<clip_id>/translation.json` по `sha256(clip_id + text + glossary_version + model)`
+  - [ ] мат и сленг не смягчаются; тест на характерные фразы
+  - [ ] таймаут и до 3 попыток; при сбое — понятная ошибка для fallback из S6-04
+  - [ ] логи `translation_started/done/failed` с `clip_id`, `segments`, `chars`, `duration_ms`
+  - [ ] unit-тесты: заглушка, сохранение таймкодов, кэш, глоссарий, таймаут
+
+### S6-03 · TTS за интерфейсом и определение пола голоса
+- status: todo
+- owner: —
+- depends on: S6-01
+- area: `src/shorteditor/pipeline/tts.py`, `tests/unit/`
+- acceptance:
+  - [ ] протокол `SpeechSynthesizer.synthesize(text, voice, language, speed)` возвращает путь и длительность
+  - [ ] Yandex SpeechKit — основной провайдер; edge-tts — fallback; Silero MIT — офлайн-режим за флагом
+  - [ ] ключи только из `.env`; без ключа Yandex автоматически выбирается edge-tts с записью в лог
+  - [ ] синтез по сегментам, а не одним куском; длительность меряется ffprobe
+  - [ ] определение пола: override канала → медианная F0 по нескольким сегментам (порог 165 Гц) → мужской по умолчанию; лог `dubbing_gender_uncertain`
+  - [ ] голоса `voice_male`/`voice_female` из конфига, без хардкода в коде
+  - [ ] таймаут, до 3 попыток, пустой/битый файл — повтор
+  - [ ] unit-тесты: провайдер-заглушка, fallback Yandex→edge, выбор голоса по полу, таймаут
+  - [ ] замер: 60-секундный клип синтезируется за ≤ 60 с на 2 vCPU (сеть/локально — по выбранному провайдеру)
+
+### S6-04 · Статус DUBBING и сборка русской дорожки
+- status: todo
+- owner: —
+- depends on: S6-02, S6-03
+- area: `src/shorteditor/pipeline/dubbing.py`, `src/shorteditor/core/statuses.py`, `src/shorteditor/storage/`, `src/shorteditor/bot/app.py`
+- acceptance:
+  - [ ] `ClipStatus.DUBBING` между `TRANSCRIBING` и `RENDERING`; для `ru` статус пропускается
+  - [ ] worker обрабатывает `DUBBING`, переходы `TRANSCRIBING → DUBBING → RENDERING` и `→ FAILED`
+  - [ ] `DubStep`: транскрипт → перевод → TTS по сегментам → atempo 0.85–1.15 → сборка по `start`/`end` → `dub.m4a`
+  - [ ] если TTS длиннее слота: atempo, затем сокращение текста (до 2 итераций); без наложения сегментов
+  - [ ] если короче — тишина до `end`; суммарный дрейф ≤ 300 мс
+  - [ ] миграция БД v7: таблица `dubs` (`clip_id`, `version`, `status`, `source_language`, `target_language`, `tts_provider`, `voice`, `voice_gender`, `translation_path`, `audio_path`, `metrics_json`, `created_at`, `updated_at`)
+  - [ ] кэш `data/dubbing/<clip_id>/{translation.json,tts/seg_*.wav,dub.m4a,dubbing.json}`; при переделке переиспользуются неизменённые сегменты
+  - [ ] `meta.json` получает блок `dubbing` (провайдер, голос, пол, atempo, LUFS, fallback)
+  - [ ] unit/integration-тесты: подгонка длительности, сборка без наложений, миграция v7, RU-клип не затронут
+
+### S6-05 · Ducking, микс и сохранение игрового звука
+- status: todo
+- owner: —
+- depends on: S6-04
+- area: `src/shorteditor/pipeline/dubbing.py`, `src/shorteditor/pipeline/render.py`
+- acceptance:
+  - [ ] оригинальная дорожка приглушается на `dubbing.audio.duck_db` (по умолчанию −16 дБ), TTS микшируется сверху
+  - [ ] игровой звук/музыка слышны, английская речь не перекрывает русскую
+  - [ ] loudnorm: −16 LUFS integrated ±1, true peak ≤ −1.5 dBTP, без клиппинга
+  - [ ] `RenderStep`/`build_render_command` принимают внешнюю дорожку и подают её вместо `0:a`; видео-фильтры не меняются
+  - [ ] при недоступном ducking — TTS-дорожка + предупреждение админу, клип не теряется
+  - [ ] `VocalSeparator` остаётся интерфейсом-заглушкой (Demucs вне v1)
+  - [ ] unit-тесты микса, LUFS/true peak, fallback; integration — рендер с `dub.m4a`
+
+### S6-06 · Русские субтитры для EN-клипов
+- status: todo
+- owner: —
+- depends on: S6-02, S3-05
+- area: `src/shorteditor/pipeline/subtitles.py`, `src/shorteditor/pipeline/render.py`
+- acceptance:
+  - [ ] текст субтитров для `en` — перевод сегментов, таймкоды только из Whisper
+  - [ ] обычные построчные субтитры, **без караоке**; для `ru` караоке не меняется
+  - [ ] разбиение на строки ≤ 25 символов / ≤ 6 слов после перевода, без потери сегментов
+  - [ ] `.ass` и шаблон 1080×1920 без изменений; шрифт/обводка/позиция как у RU
+  - [ ] при нехватке места текст сокращается, а не растягиваются таймкоды
+  - [ ] unit-тесты: EN→RU субтитры, отсутствие караоке для EN, сохранение таймкодов, RU-регрессия
+
+### S6-07 · E2E англоязычного клипа и замер
+- status: todo
+- owner: —
+- depends on: S6-05, S6-06
+- area: `tests/integration/`, `docs/`
+- acceptance:
+  - [ ] живой EN-клип 30–60 с: найден → одобрен → перевод → TTS → ducking → рендер → `sent_for_review`
+  - [ ] субтитры русские, озвучка русская, голос совпадает по полу, игровой звук слышен
+  - [ ] админ слышит и видит результат до публикации; карточка с пометкой `🌐 EN→RU · AI-озвучка`
+  - [ ] RU-клип проходит старый путь без изменений
+  - [ ] замер: ≤ 15 мин на клип, пик RAM ≤ +1 ГБ (Yandex/edge), результат записан в `docs/HANDOFF.md`
+  - [ ] обновлены `meta.json`, `dubs`, HANDOFF, README; ADR D-058 при необходимости уточнён
+  - [ ] pytest/Ruff зелёные
+
+---
+
 ## История (append-only)
 
 Формат: `дата · ID · агент · что сделано · что осталось · следующий шаг`
@@ -565,3 +675,4 @@
 2026-12-04 · S3-11 (перехват карточки одним админом) · agent (OpenCode) · карточка больше не даёт approve/reject всем сразу: первый нажавший «✋ Взять инициативу» атомарно становится владельцем (`BEGIN IMMEDIATE`, частичный уникальный индекс `idx_clips_active_owner`, повторный перехват другим админом → `ALREADY_TAKEN`, занятый админ → `BUSY`). Владелец получает approve/reject, остальные — подпись «👤 Взял: <имя>» и пустую клавиатуру; все доставленные копии хранятся в `clip_cards` (миграция v6) и обновляются вместе. Через `parser.claim_timeout_minutes` (10) бездействие возвращает клип в очередь, `claim_expiry_scan` каждую минуту снимает просрочку и уведомляет админов. Занятым админам новые карточки не отправляются (`busy_admin_ids`), при полной занятости кандидат остаётся в `new` и повторяется следующим тиком. Модерация №2 уходит только владельцу; publish/reject/revision проверяют `owner_id`, старые карточки без владельца первый нажавший забирает себе. · проверено: `pytest` (полный прогон, включая `tests/unit/test_claims.py`) и Ruff зелёные; логика перехвата, занятости, тайм-аута, чужого нажатия и обновления копий покрыта unit-тестами · не проверено: живой Telegram-клик по новой карточке и фактический рестарт бота на новом коде · следующий шаг: перезапустить бота, нажать «Взять инициативу» на следующей карточке и проверить перехват/тайм-аут вживую
 2026-12-04 · S3-09 (контроль размера видео) · agent (WorkBuddy) · задача была сделана на 70–80 %: `_fit_size()` ужимал до 45 МБ двумя проходами `crf +4`, а `TelegramReviewNotifier` отправлял файл документом. Хвосты: (1) пороги разъехались — нотификатор проверял 50 МБ, поэтому файл 46–50 МБ уходил видео вопреки ТЗ; (2) итоговый `crf` и размер оставались только в логах, `meta.json` не писался нигде, хотя шаблон `publish.meta_template` в конфиге уже был; (3) не было теста на «после двух усадок всё ещё больше лимита». Сделано: `_fit_size()` возвращает `FitOutcome` (путь, финальный `crf`, число усадок, размер, `oversized`), рядом с видео пишется `meta.json` (`schema_version: 1`, блок `render` из §3.8 + `size_limit_mb`/`crf_requested`/`crf_step`/`shrink_attempts`/`oversized`), в лог добавлено `render_meta_written`; нотификатор берёт порог из `render.max_size_mb` и клампит его лимитом Bot API `min(…, 50)`; `app.py` передаёт `config.render.max_size_mb`. Тесты: `test_step_shrinks_oversized_render_until_it_fits` и `test_step_gives_up_after_max_shrink_attempts` теперь проверяют `meta.json`, добавлены `test_oversized_render_goes_as_document_and_keeps_status` (2 усадки → документ + «⚠️ Файл больше 1 МБ» + статус `sent_for_review` + `oversized: true`), `test_review_notifier_sends_oversized_file_as_document`, `test_review_notifier_keeps_video_under_limit`, `test_review_notifier_never_exceeds_bot_api_video_limit`. · проверено: 457 тестов зелёные, Ruff без замечаний · не проверено: живой рендер файла 45–50 МБ на реальном ffmpeg и клик по документу в Telegram · следующий шаг: перезапустить бота на новом коде и посмотреть `meta.json` у следующего рендера
 2026-12-04 · S3-09 (merge) · agent (OpenCode) · PR [#8](https://github.com/fedorshibeko8-bot/shortEditor/pull/8) смержен в `main` (`d6ca416`), CI `Ruff and pytest` зелёный (27 с). Бот перезапущен на новом коде: остановлены PID 10116 и дубль 6184, запущен один процесс PID 17284 из `.venv312`, `bot_started` в 11:08 UTC. Дублирующая локальная ветка `task/S3-09-video-size` удалена — работа уже была в `task/S3-09-render-size`. · проверено: 457 pytest и Ruff зелёные, PR смержен, polling активен · не проверено: `meta.json` и усадка 45–50 МБ на живом клипе · следующий шаг: S3-10 (валидация готового рендера)
+2026-12-05 · U-12 + S6-01…S6-07 (ТЗ локализации EN→RU) · agent (OpenCode) · по ответам заказчика оформлено ТЗ-дополнение `docs/SPEC-DUBBING.md`: `ru` и `en` в одном 7-дневном окне и одном шаблоне GTA VI; для `en` — русские построчные субтитры без караоке, русская озвучка, голос по полу стримера, оригинальная дорожка приглушается (ducking −16 дБ), мат/сленг сохраняются. Добавлен §13 с расчётом ресурсов и цены: Yandex SpeechKit ~70–250 ₽/мес, edge-tts бесплатно, Silero MIT офлайн +1.2–1.7 ГБ диска и до 1.5 ГБ RAM, ElevenLabs $6–22/мес. Зафиксированы U-12 в `docs/SPEC.md` и ADR D-058; заведены S6-01…S6-07 (все `todo`). · проверено: документы согласованы между собой, код не менялся · не проверено: ни один провайдер TTS вживую, стоимости взяты из официальных прайсов на 05.12.2026 · следующий шаг: S3-10/S3-08, затем S6-01 (языковая маршрутизация) силами следующего агента
