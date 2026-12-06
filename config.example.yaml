@@ -174,13 +174,13 @@ dubbing:
     timeout_seconds: 60
     max_chars_per_second: 14
   tts:
-    provider: yandex
-    fallback_provider: edge
-    voice_male: filipp
-    voice_female: alena
-    # Голоса fallback-провайдера: у edge/Yandex разные идентификаторы.
-    fallback_voice_male: ru-RU-DmitryNeural
-    fallback_voice_female: ru-RU-SvetlanaNeural
+    provider: edge            # edge (бесплатный API) | silero (локальная MIT-модель)
+    fallback_provider: silero
+    voice_male: ru-RU-DmitryNeural
+    voice_female: ru-RU-SvetlanaNeural
+    # Голоса fallback-провайдера: у edge и Silero разные идентификаторы.
+    fallback_voice_male: aidar      # Silero: aidar/eugene
+    fallback_voice_female: baya     # Silero: baya/kseniya
     speed: 1.0
     sample_rate: 48000
     timeout_seconds: 120

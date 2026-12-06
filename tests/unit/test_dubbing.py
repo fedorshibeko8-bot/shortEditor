@@ -148,11 +148,11 @@ def test_render_meta_merges_dubbing_block_and_bumps_schema(tmp_path: Path) -> No
         hook_text=None,
         fit=fit,
         config=AppConfig().render,
-        dubbing={"provider": "yandex", "voice": "filipp"},
+        dubbing={"provider": "edge", "voice": "ru-RU-DmitryNeural"},
     )
 
     assert payload["schema_version"] == 2
-    assert payload["dubbing"] == {"provider": "yandex", "voice": "filipp"}
+    assert payload["dubbing"] == {"provider": "edge", "voice": "ru-RU-DmitryNeural"}
     assert payload["render"]["file"] == "render.mp4"
 
 

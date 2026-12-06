@@ -1,38 +1,31 @@
 """Segmented text-to-speech behind a replaceable provider interface (SPEC-DUBBING §6).
 
-Yandex SpeechKit is primary, edge-tts is the free fallback, Silero is an opt-in
-offline provider. Every provider returns a real file plus the duration measured
-with ffprobe; retries and provider fallback live in :class:`TtsService`, not in
-the pipeline step that assembles the dub track.
+edge-tts (free API) is primary, Silero (local MIT model) is the offline
+fallback. No paid provider and no API key is required. Every provider returns a
+real file plus the duration measured with ffprobe; retries and provider fallback
+live in :class:`TtsService`, not in the pipeline step that assembles the track.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
 import math
-import os
 import statistics
 import struct
 import time
 import wave
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
 from shorteditor.core.config import DubbingConfig, DubbingTtsConfig
 from shorteditor.pipeline.download import CommandResult, CommandRunner, run_command
 
 logger = logging.getLogger(__name__)
 
-YANDEX_TTS_URL = "https://tts.api.cloud.yandex.net/speech/v1/tts:synthesize"
-ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech"
 F0_MIN_HZ = 80
 F0_MAX_HZ = 300
 MIN_VOICED_SEGMENTS = 2
@@ -147,71 +140,6 @@ class _FileProvider:
         return SynthesizedAudio(path=path, duration_sec=duration)
 
 
-class YandexSpeechSynthesizer(_FileProvider):
-    """SpeechKit v1 synthesis; the API key is read from the environment only."""
-
-    name = "yandex"
-
-    def __init__(
-        self,
-        config: DubbingTtsConfig,
-        cache_dir: str | Path,
-        *,
-        env: Mapping[str, str] | None = None,
-        runner: CommandRunner = run_command,
-    ) -> None:
-        super().__init__(config, cache_dir, runner=runner)
-        self._env: Mapping[str, str] = os.environ if env is None else env
-
-    @property
-    def configured(self) -> bool:
-        return bool(self._env.get("YANDEX_TTS_API_KEY"))
-
-    def _request(self, text: str, voice: str, language: str, speed: float) -> bytes:
-        key = self._env.get("YANDEX_TTS_API_KEY")
-        if not key:
-            raise TtsError("YANDEX_TTS_API_KEY is not set")
-        body = urlencode(
-            {
-                "text": text,
-                "lang": language,
-                "voice": voice,
-                "speed": speed,
-                "format": "wav",
-                "sampleRate": self.config.sample_rate,
-            }
-        ).encode("utf-8")
-        request = Request(
-            YANDEX_TTS_URL,
-            data=body,
-            headers={
-                "Authorization": f"Api-Key {key}",
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-        )
-        try:
-            with urlopen(request, timeout=self.config.timeout_seconds) as response:
-                return response.read()
-        except (HTTPError, URLError, TimeoutError, OSError) as exc:
-            raise TtsError(f"Yandex SpeechKit request failed: {exc}") from exc
-
-    async def synthesize(
-        self,
-        text: str,
-        *,
-        voice: str,
-        language: str = "ru",
-        speed: float = 1.0,
-    ) -> SynthesizedAudio:
-        path = self._path(text, voice, language, speed)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        data = await asyncio.to_thread(self._request, text, voice, language, speed)
-        if not data:
-            raise TtsError("Yandex SpeechKit returned no audio")
-        path.write_bytes(data)
-        return await self._finish(path)
-
-
 class EdgeSpeechSynthesizer(_FileProvider):
     """edge-tts fallback. The unofficial service needs no credentials."""
 
@@ -303,55 +231,6 @@ class SileroSpeechSynthesizer(_FileProvider):
         path = self._path(text, voice, language, speed)
         path.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(self._write, text, voice, path)
-        return await self._finish(path)
-
-
-class ElevenLabsSpeechSynthesizer(_FileProvider):
-    """Optional paid provider; voice IDs come from config, key from `.env`."""
-
-    name = "elevenlabs"
-    suffix = ".mp3"
-
-    def __init__(
-        self,
-        config: DubbingTtsConfig,
-        cache_dir: str | Path,
-        *,
-        env: Mapping[str, str] | None = None,
-        runner: CommandRunner = run_command,
-    ) -> None:
-        super().__init__(config, cache_dir, runner=runner)
-        self._env: Mapping[str, str] = os.environ if env is None else env
-
-    def _request(self, text: str, voice: str) -> bytes:
-        key = self._env.get("ELEVENLABS_API_KEY")
-        if not key:
-            raise TtsError("ELEVENLABS_API_KEY is not set")
-        request = Request(
-            f"{ELEVENLABS_TTS_URL}/{voice}",
-            data=json.dumps({"text": text, "model_id": "eleven_multilingual_v2"}).encode("utf-8"),
-            headers={"xi-api-key": key, "Content-Type": "application/json"},
-        )
-        try:
-            with urlopen(request, timeout=self.config.timeout_seconds) as response:
-                return response.read()
-        except (HTTPError, URLError, TimeoutError, OSError) as exc:
-            raise TtsError(f"ElevenLabs request failed: {exc}") from exc
-
-    async def synthesize(
-        self,
-        text: str,
-        *,
-        voice: str,
-        language: str = "ru",
-        speed: float = 1.0,
-    ) -> SynthesizedAudio:
-        path = self._path(text, voice, language, speed)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        mp3 = await asyncio.to_thread(self._request, text, voice)
-        if not mp3:
-            raise TtsError("ElevenLabs returned no audio")
-        path.write_bytes(mp3)
         return await self._finish(path)
 
 
@@ -448,7 +327,6 @@ class TtsService:
         clip_id: str,
         cache_root: str | Path = "data/dubbing",
         providers: Sequence[tuple[str, SpeechSynthesizer]] | None = None,
-        env: Mapping[str, str] | None = None,
         runner: CommandRunner = run_command,
         attempts: int | None = None,
         sleep: object = asyncio.sleep,
@@ -458,42 +336,19 @@ class TtsService:
         self.cache_dir = Path(cache_root) / clip_id / "tts"
         self.attempts = attempts if attempts is not None else config.retries
         self._sleep = sleep
-        self.providers = list(providers) if providers is not None else self._build(env, runner)
+        self.providers = list(providers) if providers is not None else self._build(runner)
 
-    def _build(
-        self,
-        env: Mapping[str, str] | None,
-        runner: CommandRunner,
-    ) -> list[tuple[str, SpeechSynthesizer]]:
+    def _build(self, runner: CommandRunner) -> list[tuple[str, SpeechSynthesizer]]:
+        """Only free/local providers: neither one needs an API key."""
         names = [self.config.tts.provider]
         if self.config.tts.fallback_provider != self.config.tts.provider:
             names.append(self.config.tts.fallback_provider)
         built: list[tuple[str, SpeechSynthesizer]] = []
         for name in names:
-            if name == "yandex":
-                provider = YandexSpeechSynthesizer(
-                    self.config.tts, self.cache_dir, env=env, runner=runner
-                )
-                if not provider.configured:
-                    logger.warning(
-                        "tts_provider_skipped",
-                        extra={
-                            "event": "tts_provider_skipped",
-                            "stage": "dubbing",
-                            "clip_id": self.clip_id,
-                            "provider": name,
-                            "reason": "yandex_key_missing",
-                        },
-                    )
-                    continue
-            elif name == "edge":
+            if name == "edge":
                 provider = EdgeSpeechSynthesizer(self.config.tts, self.cache_dir, runner=runner)
             elif name == "silero":
                 provider = SileroSpeechSynthesizer(self.config.tts, self.cache_dir, runner=runner)
-            elif name == "elevenlabs":
-                provider = ElevenLabsSpeechSynthesizer(
-                    self.config.tts, self.cache_dir, env=env, runner=runner
-                )
             else:  # pragma: no cover - Pydantic rejects unknown providers
                 continue
             built.append((name, provider))

@@ -51,7 +51,7 @@ Twitch Helix ──► parser ──► SQLite (new)
 - `validate(rendered: Path, source: Path) -> ValidationReport` — ffprobe-проверки (размер, кодеки, аудиодорожка, длительность) и SSIM «исходник не покроплен» (`pipeline/validation.py`).
 - `fit_size(path) -> Path` — ступенчатый crf.
 - `translate(segments, glossary) -> segments` — перевод с сохранением `start`/`end` (этап 6).
-- `synthesize(text, voice) -> audio` — TTS по сегментам; провайдер подменяем (Yandex | edge | Silero).
+- `synthesize(text, voice) -> audio` — TTS по сегментам; провайдер подменяем (edge — бесплатный API | Silero — локальная MIT-модель).
 - `dub(clip, transcript) -> Path` — сборка русской дорожки и ducking оригинала (этап 6).
 
 ## Инварианты

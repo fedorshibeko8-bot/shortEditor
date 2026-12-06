@@ -98,8 +98,8 @@ def test_dubbing_config_defaults_and_validation() -> None:
     assert dubbing.enabled is True
     assert dubbing.source_languages == ["en"]
     assert dubbing.target_language == "ru"
-    assert dubbing.tts.provider == "yandex"
-    assert dubbing.tts.fallback_provider == "edge"
+    assert dubbing.tts.provider == "edge"
+    assert dubbing.tts.fallback_provider == "silero"
     assert dubbing.translation.provider == "ct2"
     assert dubbing.voice.gender_detection == "auto"
     assert dubbing.audio.duck_mode == "sidechain"

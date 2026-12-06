@@ -319,7 +319,9 @@ class ValidationConfig(BaseModel):
 class DubbingTranslationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["ct2", "llm"] = "ct2"
+    # Единственный провайдер — локальная модель CTranslate2: внешних
+    # переводческих API проект не использует.
+    provider: Literal["ct2"] = "ct2"
     model: str = "Helsinki-NLP/opus-mt-en-ru"
     compute_type: str = "int8"
     timeout_seconds: float = Field(default=60, ge=1)
@@ -329,14 +331,17 @@ class DubbingTranslationConfig(BaseModel):
 class DubbingTtsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["yandex", "edge", "silero", "elevenlabs"] = "yandex"
-    fallback_provider: Literal["yandex", "edge", "silero", "elevenlabs"] = "edge"
-    voice_male: str = "filipp"
-    voice_female: str = "alena"
+    # Только бесплатные варианты: edge-tts — бесплатный API без ключа,
+    # Silero — локальная MIT-модель. Платных провайдеров в проекте нет.
+    provider: Literal["edge", "silero"] = "edge"
+    fallback_provider: Literal["edge", "silero"] = "silero"
+    voice_male: str = "ru-RU-DmitryNeural"
+    voice_female: str = "ru-RU-SvetlanaNeural"
     # fallback_provider uses different voice IDs; keep them in config too,
     # never hardcode a provider-specific voice in the pipeline code.
-    fallback_voice_male: str = "ru-RU-DmitryNeural"
-    fallback_voice_female: str = "ru-RU-SvetlanaNeural"
+    # Silero v5 speakers: aidar/eugene (male), baya/kseniya (female).
+    fallback_voice_male: str = "aidar"
+    fallback_voice_female: str = "baya"
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
     sample_rate: int = Field(default=48000, ge=8000)
     timeout_seconds: float = Field(default=120, ge=1)

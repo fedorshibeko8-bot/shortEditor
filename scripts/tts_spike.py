@@ -1,12 +1,13 @@
-"""SPEC-DUBBING §6.6 pronunciation spike: 5 phrases × both providers.
+"""SPEC-DUBBING §6.6 pronunciation spike: 5 phrases × both free providers.
 
-Run locally (the sandbox has no network/audio listening):
+Run locally (the sandbox has no network and cannot listen):
 
     .venv312/Scripts/python.exe scripts/tts_spike.py --provider edge --out data/dubbing/spike
-    YANDEX_TTS_API_KEY=... .venv312/Scripts/python.exe scripts/tts_spike.py --provider yandex --out data/dubbing/spike
+    .venv312/Scripts/python.exe scripts/tts_spike.py --provider silero --out data/dubbing/spike
 
-Listen to the generated files and fill the table in docs/HANDOFF.md. The script
-never guesses quality: it only produces the samples and writes a manifest.
+edge-tts uses a free API and needs no key; Silero runs fully offline (torch is
+required). Listen to the generated files and fill the table in docs/HANDOFF.md.
+The script never guesses quality: it only produces the samples and a manifest.
 """
 
 from __future__ import annotations
@@ -14,11 +15,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import subprocess
 from pathlib import Path
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
 PHRASES = {
     "01_profanity": "Ах ты, блядь, чё ты сделал, сука, пиздец как красиво",
@@ -33,35 +31,23 @@ PHRASES = {
 }
 
 
-def _yandex_bytes(text: str, voice: str, key: str) -> bytes:
-    body = urlencode(
-        {
-            "text": text,
-            "lang": "ru",
-            "voice": voice,
-            "speed": 1.0,
-            "format": "wav",
-            "sampleRate": 48000,
-        }
-    ).encode("utf-8")
-    request = Request(
-        "https://tts.api.cloud.yandex.net/speech/v1/tts:synthesize",
-        data=body,
-        headers={
-            "Authorization": f"Api-Key {key}",
-            "Content-Type": "application/x-www-form-urlencoded",
-        },
-    )
-    with urlopen(request, timeout=120) as response:
-        return response.read()
-
-
 async def _edge_file(text: str, voice: str, path: Path) -> None:
     try:
         import edge_tts
     except ImportError as exc:
         raise SystemExit("edge-tts is missing: pip install .[dubbing]") from exc
     await edge_tts.Communicate(text, voice, rate="+0%").save(str(path))
+
+
+async def _silero_file(text: str, voice: str, path: Path) -> None:
+    try:
+        import torch
+    except ImportError as exc:
+        raise SystemExit("Silero needs torch: pip install .[dubbing] && pip install torch") from exc
+    model, _ = torch.hub.load(
+        "snakers4/silero-models", "silero_tts", language="ru", model="v5_cis_base_nostress"
+    )
+    model.save_wav(text=text, speaker=voice, sample_rate=48000, audio_path=str(path))
 
 
 def _duration(path: Path) -> float | None:
@@ -89,28 +75,24 @@ def _duration(path: Path) -> float | None:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--provider", choices=("yandex", "edge"), required=True)
+    parser.add_argument("--provider", choices=("edge", "silero"), required=True)
     parser.add_argument("--out", type=Path, default=Path("data/dubbing/spike"))
     parser.add_argument(
         "--voice",
         default=None,
-        help="override provider voice; defaults to ru-RU-DmitryNeural / filipp",
+        help="override provider voice; defaults to ru-RU-DmitryNeural / aidar",
     )
     args = parser.parse_args()
-    voice = args.voice or ("ru-RU-DmitryNeural" if args.provider == "edge" else "filipp")
-    key = os.getenv("YANDEX_TTS_API_KEY", "")
-    if args.provider == "yandex" and not key:
-        raise SystemExit("YANDEX_TTS_API_KEY is not set")
+    voice = args.voice or ("ru-RU-DmitryNeural" if args.provider == "edge" else "aidar")
 
     args.out.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, object] = {"provider": args.provider, "voice": voice, "samples": []}
     for name, text in PHRASES.items():
         path = args.out / f"{name}_{args.provider}.wav"
-        if args.provider == "yandex":
-            data = await asyncio.to_thread(_yandex_bytes, text, voice, key)
-            path.write_bytes(data)
-        else:
+        if args.provider == "edge":
             await _edge_file(text, voice, path)
+        else:
+            await _silero_file(text, voice, path)
         samples = manifest["samples"]
         assert isinstance(samples, list)
         samples.append(

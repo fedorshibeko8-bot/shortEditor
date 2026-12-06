@@ -98,49 +98,58 @@ async def test_stub_provider_returns_path_and_duration(tmp_path: Path) -> None:
     assert result[0].duration_sec == 1.25
     assert result[0].path.is_file()
     # A stub is not the configured primary provider, so it gets fallback voices.
-    assert result[1:] == ("stub", "ru-RU-DmitryNeural")
+    assert result[1:] == ("stub", "aidar")
 
 
 @pytest.mark.asyncio
 async def test_fallback_to_second_provider_on_failure(tmp_path: Path) -> None:
-    primary = StubProvider("yandex", tmp_path, fail=3)
-    fallback = StubProvider("edge", tmp_path)
+    primary = StubProvider("edge", tmp_path, fail=3)
+    fallback = StubProvider("silero", tmp_path)
 
     audio, provider, voice = await service(
-        tmp_path, [("yandex", primary), ("edge", fallback)]
+        tmp_path, [("edge", primary), ("silero", fallback)]
     ).synthesize("Привет", gender="female")
 
-    assert provider == "edge"
-    assert voice == "ru-RU-SvetlanaNeural"
+    assert provider == "silero"
+    assert voice == "baya"
     assert primary.calls == 3
     assert fallback.calls == 1
     assert audio.path.is_file()
 
 
-def test_missing_yandex_key_skips_primary_without_a_network_call(tmp_path: Path) -> None:
-    tts = TtsService(
-        config(), clip_id="clip-1", cache_root=tmp_path, env={"YANDEX_TTS_API_KEY": ""}
-    )
+def test_default_chain_is_free_providers_only(tmp_path: Path) -> None:
+    tts = TtsService(config(), clip_id="clip-1", cache_root=tmp_path)
 
-    assert [name for name, _ in tts.providers] == ["edge"]
+    # edge-tts (free API) then Silero (local MIT): no keys, no paid services.
+    assert [name for name, _ in tts.providers] == ["edge", "silero"]
+
+
+def test_paid_providers_are_rejected_by_config() -> None:
+    from pydantic import ValidationError
+
+    from shorteditor.core.config import DubbingTtsConfig
+
+    for name in ("yandex", "elevenlabs"):
+        with pytest.raises(ValidationError):
+            DubbingTtsConfig(provider=name)
 
 
 def test_voices_come_from_config_for_both_providers() -> None:
     cfg = config(
         tts=AppConfig().dubbing.tts.model_copy(
             update={
-                "voice_male": "ermil",
-                "voice_female": "jane",
-                "fallback_voice_male": "ru-RU-DmitryNeural",
-                "fallback_voice_female": "ru-RU-SvetlanaNeural",
+                "voice_male": "ru-RU-DmitryNeural",
+                "voice_female": "ru-RU-SvetlanaNeural",
+                "fallback_voice_male": "aidar",
+                "fallback_voice_female": "baya",
             }
         )
     )
 
-    assert voice_for(cfg, "yandex", "male") == "ermil"
-    assert voice_for(cfg, "yandex", "female") == "jane"
     assert voice_for(cfg, "edge", "male") == "ru-RU-DmitryNeural"
     assert voice_for(cfg, "edge", "female") == "ru-RU-SvetlanaNeural"
+    assert voice_for(cfg, "silero", "male") == "aidar"
+    assert voice_for(cfg, "silero", "female") == "baya"
 
 
 @pytest.mark.asyncio
