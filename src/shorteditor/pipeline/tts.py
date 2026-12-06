@@ -31,6 +31,19 @@ F0_MAX_HZ = 300
 MIN_VOICED_SEGMENTS = 2
 F0_SPREAD_HZ = 40
 
+# edge-tts answers bursts of requests with `ConnectionClosedBeforeAudio`
+# (close code 1006) for a while and then recovers: measured on 2026-12-01,
+# seven consecutive requests died within ~15 s and the next three succeeded.
+# A flat 0.1 s pause cannot ride that out, so back off exponentially and cap the
+# pause: 0.5, 1.0, 2.0, 4.0 s for `retries: 5`.
+RETRY_BASE_DELAY_SEC = 0.5
+RETRY_MAX_DELAY_SEC = 4.0
+
+
+def retry_delay(attempt: int) -> float:
+    """Pause before the next attempt; `attempt` is 1-based."""
+    return min(RETRY_BASE_DELAY_SEC * 2 ** (attempt - 1), RETRY_MAX_DELAY_SEC)
+
 
 class TtsError(RuntimeError):
     """Synthesis failed on every configured provider."""
@@ -141,9 +154,14 @@ class _FileProvider:
 
 
 class EdgeSpeechSynthesizer(_FileProvider):
-    """edge-tts fallback. The unofficial service needs no credentials."""
+    """edge-tts provider. The free service needs no credentials.
+
+    `Communicate.save()` writes MP3 bytes, so the cache file must carry `.mp3`:
+    a `.wav` name with MP3 content breaks anything that trusts the extension.
+    """
 
     name = "edge"
+    suffix = ".mp3"
 
     async def synthesize(
         self,
@@ -414,7 +432,7 @@ class TtsService:
                         },
                     )
                     if attempt < self.attempts:
-                        await self._sleep(0.1 * attempt)
+                        await self._sleep(retry_delay(attempt))
         logger.error(
             "tts_failed",
             extra={

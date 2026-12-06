@@ -135,6 +135,50 @@ async def test_fit_duration_clamps_atempo_to_configured_range(tmp_path: Path) ->
     assert any("atempo=1.1500" in " ".join(call) for call in calls)
 
 
+@pytest.mark.asyncio
+async def test_segment_that_fits_is_passed_through_only_when_it_is_wav(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    async def runner(args: list[str], timeout: float) -> CommandResult:
+        calls.append(args)
+        # Probe says 1 s for a 1 s slot, so no atempo is needed at all.
+        return CommandResult(returncode=0, stdout="1.0\n", stderr="")
+
+    wav = tmp_path / "hash.wav"
+    wav.write_bytes(b"RIFF" + bytes(100))
+    untouched, rate = await fit_duration(
+        wav,
+        1.0,
+        config(),
+        tmp_path / "seg_0001.wav",
+        runner=runner,  # type: ignore[arg-type]
+    )
+
+    assert untouched == wav
+    assert rate == 1.0
+    assert not any("atempo" in " ".join(call) for call in calls)
+
+    # edge-tts hands back MP3: copying those bytes into `seg_0001.wav` would make
+    # the documented extension lie, so it is re-encoded once without `atempo`.
+    mp3 = tmp_path / "hash.mp3"
+    mp3.write_bytes(b"ID3" + bytes(100))
+    calls.clear()
+    converted, rate = await fit_duration(
+        mp3,
+        1.0,
+        config(),
+        tmp_path / "seg_0001.wav",
+        runner=runner,  # type: ignore[arg-type]
+    )
+
+    assert converted == tmp_path / "seg_0001.wav"
+    assert rate == 1.0
+    ffmpeg = calls[-1]
+    assert "-af" not in ffmpeg
+    assert ffmpeg[ffmpeg.index("-i") + 1] == str(mp3)
+    assert ffmpeg[-1] == str(tmp_path / "seg_0001.wav")
+
+
 def test_render_meta_merges_dubbing_block_and_bumps_schema(tmp_path: Path) -> None:
     fit = FitOutcome(tmp_path / "render.mp4", 24, 1, 1000, False)
     payload = build_render_meta(
