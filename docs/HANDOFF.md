@@ -37,7 +37,7 @@ Telegram-бот ищет Twitch-клипы ≤ 60 сек, передаёт их 
 | S3-10 — валидация рендера | не начата |
 | ТЗ-дополнение «Локализация EN→RU» | **готово**: `docs/SPEC-DUBBING.md`, U-12, ADR D-058, §13 с ресурсами/ценой |
 | Этап 6 «Локализация EN→RU» | 7 задач `todo` (S6-01…S6-07), код не начат |
-| TTS-провайдер (решение) | **Yandex SpeechKit** основной, **edge-tts** бесплатный fallback, **Silero MIT** офлайн-резерв; Demucs вне v1, только ducking |
+| TTS-провайдер (решение) | **edge-tts** (бесплатный API) основной, **Silero MIT** локальный резерв; платных провайдеров нет (D-064). Demucs вне v1, только ducking |
 | Тесты / lint | **457 passed** локально (Python 3.12 `.venv312`), Ruff без замечаний; в этой сессии код не менялся |
 | Схема БД | **v6** (`owner_id`, `owner_name`, `admin_claimed_at`, `claim_deadline`, таблица `clip_cards`) |
 | Docker-образ | **не пересобирался** в этой сессии: демон Docker не запущен |
@@ -337,3 +337,15 @@ YANDEX_TTS_API_KEY=... .venv312/Scripts/python.exe scripts/tts_spike.py --provid
 Блокеры: внешние — нет ключа Yandex, сеть в sandbox закрыта, целевой машины 2 vCPU / 4 GB нет.
 
 Проверка боевой базы (2026-12-06, agent): миграция v7→v8 прогнана на **копии** `data/shorteditor.db`, а не на живой базе. Итог: `schema_migrations = [1…8]`, таблица `dubs` создана со всеми колонками, `clips` 59 / `renders` 20 / `events` 193 — до и после совпадают, `journal_mode = delete` сохранился. Живая база осталась на v7, потому что бот сейчас не запущен: миграция применится при следующем старте. `config.yaml` намеренно оставлен с `languages: ["ru"]` — EN включать только после S6-08 (реальный перевод и TTS), иначе EN-клипы уйдут в `dubbing` без рабочего провайдера.
+
+Обновлено: 2026-12-06 · agent (WorkBuddy) · `task/S6-09-free-tts`
+Сделано: по требованию заказчика «никакого Яндекса, всё локально или через бесплатные API» TTS переведён на бесплатную связку (ADR D-064, заменяет выбор провайдера из D-058). `YandexSpeechSynthesizer` и `ElevenLabsSpeechSynthesizer` удалены из `pipeline/tts.py` вместе с HTTP-хелперами и параметром `env`; `DubbingTtsConfig` сужен до `provider: edge | silero`, дефолты — `edge` → `silero`, голоса `ru-RU-DmitryNeural`/`ru-RU-SvetlanaNeural` и `aidar`/`baya`. Перевод остаётся локальным: из схемы убран нереализованный `provider: llm`. Из `.env.example` убраны `YANDEX_TTS_API_KEY` и `ELEVENLABS_API_KEY` — ключей в проекте больше нет.
+Документация: SPEC-DUBBING §6/§6.6/§7.6/§13 переписаны под бесплатные варианты (раздел стоимости теперь про 0 ₽ и риск неофициального API), ARCHITECTURE, README, TASKS (S6-03/S6-08), HANDOFF-таблица решений. `scripts/tts_spike.py` принимает `--provider edge|silero` и не требует ключа.
+Тесты: `test_paid_providers_are_rejected_by_config` (yandex/elevenlabs не проходят валидацию), `test_default_chain_is_free_providers_only` (edge → silero), fallback-тест переведён на edge→Silero. 553 passed, Ruff чистый.
+Осталось: S6-08 — спайк на edge/Silero, живой EN-клип и прослушивание. Ключи и оплата больше не блокеры, остались сеть и уши.
+
+Обновлено: 2026-12-06 · agent (WorkBuddy) · `task/S6-09-free-tts`
+Сделано: по требованию заказчика «никакого Яндекса, всё локально или через бесплатные API» TTS переведён на бесплатную связку (ADR D-064, заменяет выбор провайдера из D-058). `YandexSpeechSynthesizer` и `ElevenLabsSpeechSynthesizer` удалены из `pipeline/tts.py` вместе с HTTP-хелперами и параметром `env`; `DubbingTtsConfig` сужен до `provider: edge | silero`, дефолты — `edge` → `silero`, голоса `ru-RU-DmitryNeural`/`ru-RU-SvetlanaNeural` и `aidar`/`baya`. Перевод остаётся локальным: из схемы убран нереализованный `provider: llm`. Из `.env.example` убраны `YANDEX_TTS_API_KEY` и `ELEVENLABS_API_KEY` — ключей в проекте больше нет.
+Документация: SPEC-DUBBING §6/§6.6/§7.6/§13 переписаны под бесплатные варианты (раздел стоимости теперь про 0 ₽ и риск неофициального API), ARCHITECTURE, README, TASKS (S6-03/S6-08), HANDOFF-таблица решений. `scripts/tts_spike.py` принимает `--provider edge|silero` и не требует ключа.
+Тесты: `test_paid_providers_are_rejected_by_config` (yandex/elevenlabs не проходят валидацию), `test_default_chain_is_free_providers_only` (edge → silero), fallback-тест переведён на edge→Silero. 553 passed, Ruff чистый.
+Осталось: S6-08 — спайк на edge/Silero, живой EN-клип и прослушивание. Ключи и оплата больше не блокеры, остались сеть и уши.

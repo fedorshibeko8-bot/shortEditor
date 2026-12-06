@@ -90,22 +90,22 @@ python scripts/demo_run.py --asr real          # настоящий faster-whisp
 Англоязычный клип проходит `transcribing → dubbing → rendering`. Шаги дубляжа:
 
 ```bash
-pip install -e '.[dubbing]'                  # ctranslate2 + tokenizers для перевода
-# ключ Yandex SpeechKit — только в .env, без него автоматически берётся edge-tts:
-echo "YANDEX_TTS_API_KEY=..." >> .env
+pip install -e '.[dubbing]'   # ctranslate2 + tokenizers + edge-tts
+# ключи не нужны: перевод локальный, озвучка — бесплатный edge-tts,
+# офлайн-резерв — Silero (локальная MIT-модель, требует torch)
 ```
 
 | Шаг | Модуль | Что делает |
 |---|---|---|
 | перевод | `pipeline/translation.py` | сегментный EN→RU (`Helsinki-NLP/opus-mt-en-ru`, int8), глоссарий до/после, кэш `translation.json` |
-| синтез | `pipeline/tts.py` | Yandex → edge-tts → Silero (офлайн), голос по полу канала, ffprobe-длительность |
+| синтез | `pipeline/tts.py` | edge-tts (бесплатный API) → Silero (локально), голос по полу канала, ffprobe-длительность |
 | сборка | `pipeline/dubbing.py` | atempo 0.85–1.15, сокращение текста (≤ 2 раза), `dub.m4a` строго по таймкодам Whisper |
 | микс | `pipeline/mixing.py` | sidechain-ducking оригинала, два прохода loudnorm (−16 LUFS), fallback на постоянное приглушение |
 | субтитры | `pipeline/subtitles.py` | построчные русские строки из озвученного текста, без караоке |
 
 Всё складывается в `data/dubbing/<clip_id>/` (`translation.json`, `tts/seg_*.wav`, `dub.m4a`, `dubbing.json`); блок `dubbing` попадает в `meta.json` (`schema_version: 2`). Замер на 30-секундном клипе (Windows, синтетический звук вместо провайдера): дубляж 3.9 с, рендер 6.1 с, пик RSS 181 МБ — `python scripts/dubbing_bench.py --seconds 30`.
 
-Спайк произношения (мат, английские термины, числительные, ник) — `python scripts/tts_spike.py`; требует ключ провайдера и прослушивания.
+Спайк произношения (мат, английские термины, числительные, ник) — `python scripts/tts_spike.py --provider edge|silero`; ключ не нужен, нужно прослушивание.
 
 ## Живой парсер без ключей Twitch
 
