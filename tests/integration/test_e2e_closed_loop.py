@@ -62,7 +62,14 @@ class ReviewSink:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def send_for_review(self, clip_id: str, video: Path, *, version: int) -> None:
+    async def send_for_review(
+        self,
+        clip_id: str,
+        video: Path,
+        *,
+        version: int,
+        dubbing: dict[str, object] | None = None,
+    ) -> None:
         self.calls.append(clip_id)
 
 

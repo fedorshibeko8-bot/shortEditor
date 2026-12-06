@@ -20,7 +20,14 @@ class ConsoleReviewer:
         self.printer = printer
         self.cards: list[ReviewCard] = []
 
-    async def send_for_review(self, clip_id: str, video: Path, *, version: int) -> None:
+    async def send_for_review(
+        self,
+        clip_id: str,
+        video: Path,
+        *,
+        version: int,
+        dubbing: dict[str, object] | None = None,
+    ) -> None:
         path = Path(video)
         size_mb = path.stat().st_size / (1024 * 1024) if path.is_file() else 0.0
         card = ReviewCard(clip_id=clip_id, video=path, version=version, size_mb=size_mb)
@@ -30,6 +37,11 @@ class ConsoleReviewer:
         self.printer(f"Клип: {clip_id} · версия {version}")
         self.printer(f"Файл: {path}")
         self.printer(f"Размер: {size_mb:.2f} МБ")
+        if dubbing:
+            mode = str(dubbing.get("duck_mode") or "?")
+            self.printer(f"Озвучка: {dubbing.get('target_language')} · ducking: {mode}")
+            if mode != "sidechain":
+                self.printer("ВНИМАНИЕ: ducking недоступен, игра приглушена постоянно")
         self.printer("Кнопки: [1] Опубликовать  [2] На переделку  [3] Отказ")
 
     @property

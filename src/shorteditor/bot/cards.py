@@ -383,6 +383,7 @@ def format_review_caption(
     hook_text: str | None,
     size_bytes: int | None,
     comment: str | None = None,
+    dubbing: dict[str, object] | None = None,
 ) -> str:
     lines = [f"<b>{html.escape(title or 'Без названия')}</b>"]
     if channel_name:
@@ -392,6 +393,24 @@ def format_review_caption(
         lines.append(f"Хук: {html.escape(hook_text)}")
     if size_bytes:
         lines.append(f"Размер: {size_bytes / (1024 * 1024):.1f} МБ")
+    if dubbing:
+        lines.append(format_dubbing_line(dubbing))
     if comment:
         lines.append(f"Комментарий: {html.escape(comment)}")
     return "\n".join(lines)
+
+
+def format_dubbing_line(dubbing: dict[str, object]) -> str:
+    """`🌐 EN→RU · AI-озвучка` plus a warning when ducking fell back."""
+    source = str(dubbing.get("source_language") or "?").upper()
+    target = str(dubbing.get("target_language") or "?").upper()
+    voice = dubbing.get("voice")
+    gender = dubbing.get("voice_gender")
+    details = " · ".join(str(item) for item in (voice, gender) if item)
+    line = f"🌐 {html.escape(source)}→{html.escape(target)} · AI-озвучка"
+    if details:
+        line = f"{line} ({html.escape(details)})"
+    mode = str(dubbing.get("duck_mode") or "")
+    if mode and mode != "sidechain":
+        line = f"{line}\n⚠️ Ducking недоступен: игра приглушена постоянно"
+    return line

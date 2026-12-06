@@ -64,7 +64,9 @@ class VideoRenderer(Protocol):
 
     async def probe(self, source: Path) -> SourceInfo: ...
 
-    async def render(self, source: Path, output: Path, *, fps: int | None) -> Path: ...
+    async def render(
+        self, source: Path, output: Path, *, fps: int | None, audio_track: Path | None = None
+    ) -> Path: ...
 
     async def shrink(self, output: Path, *, crf: int) -> Path: ...
 
@@ -75,7 +77,14 @@ class ReviewNotifier(Protocol):
     Implemented in the bot layer so the pipeline stays free of Telegram markup.
     """
 
-    async def send_for_review(self, clip_id: str, video: Path, *, version: int) -> None: ...
+    async def send_for_review(
+        self,
+        clip_id: str,
+        video: Path,
+        *,
+        version: int,
+        dubbing: dict[str, object] | None = None,
+    ) -> None: ...
 
 
 def render_directory(config: RenderConfig, clip_id: str) -> Path:
@@ -332,7 +341,10 @@ def build_render_command(
     *,
     fps: int | None,
     fonts_dir: str | None = None,
+    audio_track: Path | None = None,
 ) -> list[str]:
+    extra_input = ["-i", str(audio_track)] if audio_track is not None else []
+    audio_map = ["-map", "1:a"] if audio_track is not None else ["-map", "0:a?"]
     return [
         config.ffmpeg_binary,
         "-hide_banner",
@@ -342,12 +354,12 @@ def build_render_command(
         "-y",
         "-i",
         str(source),
+        *extra_input,
         "-filter_complex",
         build_filter_graph(config, fps=fps, fonts_dir=fonts_dir),
         "-map",
         "[vout]",
-        "-map",
-        "0:a?",
+        *audio_map,
         "-c:v",
         config.video_codec,
         "-preset",
@@ -463,7 +475,9 @@ class FfmpegRenderer:
             raise _command_failure("ffprobe", result)
         return parse_probe_output(result.stdout)
 
-    async def render(self, source: Path, output: Path, *, fps: int | None) -> Path:
+    async def render(
+        self, source: Path, output: Path, *, fps: int | None, audio_track: Path | None = None
+    ) -> Path:
         # ffmpeg runs with cwd = output.parent so `ass=subtitles.ass` needs no
         # escaping; both paths must therefore be absolute, otherwise a relative
         # source resolves against the wrong directory.
@@ -478,6 +492,7 @@ class FfmpegRenderer:
                 self.config,
                 fps=fps,
                 fonts_dir=fonts,
+                audio_track=audio_track,
             ),
             self.config.timeout_seconds,
             cwd=absolute_output.parent,
@@ -546,6 +561,12 @@ class RenderStep:
         source = self.downloads_directory / clip_id / SOURCE_FILENAME
         if not source.is_file():
             raise RenderError(f"source video is missing for clip {clip_id}")
+        dubbing_block = load_dubbing_meta(clip_id)
+        audio_track: Path | None = None
+        if dubbing_block is not None and dubbing_block.get("mix_path"):
+            candidate = Path(str(dubbing_block["mix_path"]))
+            if candidate.is_file():
+                audio_track = candidate
 
         options = await self.repository.load_render_options(clip_id)
         subtitles_config = effective_subtitles_config(self.subtitles_config, options)
@@ -562,6 +583,8 @@ class RenderStep:
                 subtitles_config,
                 duration_sec=clip.duration_sec,
                 clip_url=clip.clip_url,
+                audio_track=audio_track,
+                dubbing_block=dubbing_block,
             )
         else:
             output = Path(record.file_path or "")
@@ -576,7 +599,9 @@ class RenderStep:
             )
 
         if self.review_notifier is not None:
-            await self.review_notifier.send_for_review(clip_id, output, version=record.version)
+            await self.review_notifier.send_for_review(
+                clip_id, output, version=record.version, dubbing=dubbing_block
+            )
 
         await self.repository.transition(clip_id, ClipStatus.SENT_FOR_REVIEW)
         await self.repository.mark_render_delivered(clip_id, record.version)
@@ -612,6 +637,8 @@ class RenderStep:
         *,
         duration_sec: float | None,
         clip_url: str | None,
+        audio_track: Path | None = None,
+        dubbing_block: dict[str, object] | None = None,
     ) -> Path:
         workdir = render_version_directory(self.render_config, clip_id, version)
         workdir.mkdir(parents=True, exist_ok=True)
@@ -632,7 +659,10 @@ class RenderStep:
         output = workdir / RENDER_FILENAME
         report: ValidationReport | None = None
         try:
-            await self.renderer.render(source, output, fps=fps)
+            # Stubs in older tests implement the original signature; only pass
+            # the extra input when a dub track was actually prepared.
+            audio_kwargs = {} if audio_track is None else {"audio_track": audio_track}
+            await self.renderer.render(source, output, fps=fps, **audio_kwargs)
             fit = await self._fit_size(output)
             output = fit.path
             if self.validator is not None:
@@ -683,7 +713,7 @@ class RenderStep:
                 fit=fit,
                 config=self.render_config,
                 validation=report,
-                dubbing=load_dubbing_meta(clip_id),
+                dubbing=dubbing_block,
             ),
         )
         self._logger.info(

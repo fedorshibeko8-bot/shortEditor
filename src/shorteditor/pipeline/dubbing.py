@@ -21,6 +21,7 @@ from typing import Protocol
 from shorteditor.core.config import DubbingConfig
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.pipeline.download import CommandRunner, run_command
+from shorteditor.pipeline.mixing import DubMixer
 from shorteditor.pipeline.transcribe import Word, words_from_json
 from shorteditor.pipeline.translation import TranscriptSegment, TranslatedSegment, Translator
 from shorteditor.pipeline.tts import SynthesizedAudio, probe_duration
@@ -371,6 +372,9 @@ class DubStep:
         audio_path = await assemble_dub(
             fitted, clip_duration, workdir / DUB_FILENAME, self.config, runner=self._runner
         )
+        mixed_path, mix_report = await DubMixer(
+            self.config.audio, runner=self._runner, timeout=self.config.tts.timeout_seconds
+        ).mix(source, audio_path, workdir / "mixed.wav")
         gaps = [
             following.start - (item.start + min(item.duration_sec, item.end - item.start))
             for item, following in pairwise(fitted)
@@ -404,8 +408,10 @@ class DubStep:
             "voice": fitted[0].voice,
             "voice_gender": decision.gender,
             "voice_f0_hz": None if decision.f0_hz is None else round(decision.f0_hz, 1),
-            "duck_mode": self.config.audio.duck_mode,
+            "duck_mode": mix_report.duck_mode,
             "duck_db": self.config.audio.duck_db,
+            "mix": mix_report.as_meta(),
+            "mix_path": str(mixed_path),
             "atempo_range": [self.config.tts.min_atempo, self.config.tts.max_atempo],
             "shortenings": shortenings,
             "max_drift_ms": max_drift_ms,
@@ -436,6 +442,7 @@ class DubStep:
                     {
                         "shortenings": shortenings,
                         "max_drift_ms": max_drift_ms,
+                        "duck_mode": mix_report.duck_mode,
                         "segments": len(fitted),
                         "duration_ms": round((time.monotonic() - started) * 1000),
                     }
