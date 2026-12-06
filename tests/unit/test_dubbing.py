@@ -552,3 +552,25 @@ def _mix_runner(calls: list[list[str]], *, mean_before: str = "-20.0", mean_afte
         return CommandResult(returncode=0, stdout="", stderr="")
 
     return runner
+
+
+def test_drift_counts_only_overflow_not_silence_padding() -> None:
+    from shorteditor.pipeline.dubbing import DubbedSegment, drift_ms
+
+    def segment(start: float, end: float, duration: float) -> DubbedSegment:
+        return DubbedSegment(
+            start=start,
+            end=end,
+            text="текст",
+            source_text="text",
+            path="seg.wav",
+            duration_sec=duration,
+            atempo=1.0,
+            provider="stub",
+            voice="filipp",
+        )
+
+    assert drift_ms([segment(0.0, 2.0, 0.8)]) == 0
+    assert drift_ms([segment(0.0, 2.0, 2.0)]) == 0
+    assert drift_ms([segment(0.0, 2.0, 2.45)]) == 450
+    assert drift_ms([segment(0.0, 1.0, 0.5), segment(1.0, 2.0, 1.3)]) == 300

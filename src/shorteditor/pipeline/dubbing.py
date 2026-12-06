@@ -265,9 +265,7 @@ def load_dubbing_meta(
     return None
 
 
-def dub_subtitle_lines(
-    block: Mapping[str, object], config: SubtitlesConfig
-) -> list[SubtitleLine]:
+def dub_subtitle_lines(block: Mapping[str, object], config: SubtitlesConfig) -> list[SubtitleLine]:
     """Subtitle lines built from the *spoken* Russian text, never from Whisper.
 
     The invariant from D-059: subtitles and TTS must match word for word, so
@@ -294,6 +292,21 @@ def dub_subtitle_lines(
         max_words_per_line=config.max_words_per_line,
         max_word_seconds=config.max_word_seconds,
         pause_gap_seconds=config.pause_gap_seconds,
+    )
+
+
+def drift_ms(segments: Sequence[DubbedSegment]) -> int:
+    """Overflow beyond each Whisper slot, in milliseconds.
+
+    A segment shorter than its slot is padded with silence by design, so it is
+    not drift; only audio that runs past `end` is (SPEC-DUBBING §6.3).
+    """
+    return round(
+        max(
+            (max(0.0, item.duration_sec - (item.end - item.start)) for item in segments),
+            default=0.0,
+        )
+        * 1000
     )
 
 
@@ -424,16 +437,9 @@ class DubStep:
         ]
         if any(gap < -0.001 for gap in gaps):
             raise DubError("dub segments overlap; refusing to publish the track")
-        max_drift_ms = round(
-            max(
-                (
-                    abs(min(item.duration_sec, item.end - item.start) - (item.end - item.start))
-                    for item in fitted
-                ),
-                default=0.0,
-            )
-            * 1000
-        )
+        # Drift is overflow only: a segment shorter than its slot is padded with
+        # silence by design, so it must not count as drift (SPEC-DUBBING §6.3).
+        max_drift_ms = drift_ms(fitted)
         if max_drift_ms > 300:
             logger.warning(
                 "dubbing_drift_above_budget",
