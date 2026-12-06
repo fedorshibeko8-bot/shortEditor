@@ -159,7 +159,14 @@ class FakeNotifier:
         self.calls: list[tuple[str, Path, int]] = []
         self.fail_first = fail_first
 
-    async def send_for_review(self, clip_id: str, video: Path, *, version: int) -> None:
+    async def send_for_review(
+        self,
+        clip_id: str,
+        video: Path,
+        *,
+        version: int,
+        dubbing: dict[str, object] | None = None,
+    ) -> None:
         if self.fail_first and not self.calls:
             self.calls.append((clip_id, video, version))
             raise RuntimeError("telegram is down")

@@ -80,7 +80,14 @@ class TelegramReviewNotifier:
         # проверка обновляет его в фоне.
         self.skip_ids = skip_ids
 
-    async def send_for_review(self, clip_id: str, video: Path, *, version: int) -> None:
+    async def send_for_review(
+        self,
+        clip_id: str,
+        video: Path,
+        *,
+        version: int,
+        dubbing: dict[str, object] | None = None,
+    ) -> None:
         path = Path(video)
         record = await self.repository.latest_render(clip_id)
         clip = await self.repository.get_clip(clip_id)
@@ -92,6 +99,7 @@ class TelegramReviewNotifier:
             mode=mode,
             hook_text=record.hook_text if record else None,
             size_bytes=record.size_bytes if record else None,
+            dubbing=dubbing,
         )
         keyboard = build_review_keyboard(clip_id)
         size_mb = path.stat().st_size / (1024 * 1024) if path.is_file() else 0
