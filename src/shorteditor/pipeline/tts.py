@@ -39,6 +39,11 @@ F0_SPREAD_HZ = 40
 RETRY_BASE_DELAY_SEC = 0.5
 RETRY_MAX_DELAY_SEC = 4.0
 
+# In Silero's hubconf the model id is the `speaker` argument: passing `model=`
+# collides with torch.hub.load()'s own parameter. v5 packaged models return
+# (model, example_text), unlike the older JIT models' 5-tuple.
+SILERO_MODEL_ID = "v5_cis_base_nostress"
+
 
 def retry_delay(attempt: int) -> float:
     """Pause before the next attempt; `attempt` is 1-based."""
@@ -212,14 +217,16 @@ class SileroSpeechSynthesizer(_FileProvider):
         except ImportError as exc:  # pragma: no cover - depends on optional extras
             raise TtsError("Silero offline TTS needs torch (`pip install .[dubbing]`)") from exc
         try:
-            self._model = torch.hub.load(
+            loaded = torch.hub.load(
                 "snakers4/silero-models",
                 "silero_tts",
                 language="ru",
-                model="v5_cis_base_nostress",
+                speaker=SILERO_MODEL_ID,
+                trust_repo=True,
             )
         except Exception as exc:
             raise TtsError(f"Silero model could not be loaded: {exc}") from exc
+        self._model = loaded[0] if isinstance(loaded, tuple) else loaded
         return self._model
 
     def _write(self, text: str, voice: str, path: Path) -> None:
@@ -253,11 +260,16 @@ class SileroSpeechSynthesizer(_FileProvider):
 
 
 def voice_for(config: DubbingConfig, provider: str, gender: str) -> str:
-    """Config-driven voice selection; the primary and fallback IDs differ."""
+    """Pick a voice by provider family, not by who happens to be primary.
+
+    The `fallback_voice_*` fields belong to Silero even when Silero is the
+    primary provider; keying on `config.tts.provider` fed edge voice IDs to
+    Silero (and vice versa) as soon as the two were swapped in config.
+    """
     female = gender == "female"
-    if provider == config.tts.provider:
-        return config.tts.voice_female if female else config.tts.voice_male
-    return config.tts.fallback_voice_female if female else config.tts.fallback_voice_male
+    if provider == "silero":
+        return config.tts.fallback_voice_female if female else config.tts.fallback_voice_male
+    return config.tts.voice_female if female else config.tts.voice_male
 
 
 def _wav_samples(path: Path) -> tuple[list[int], int]:

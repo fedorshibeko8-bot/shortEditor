@@ -90,9 +90,10 @@ python scripts/demo_run.py --asr real          # настоящий faster-whisp
 Англоязычный клип проходит `transcribing → dubbing → rendering`. Шаги дубляжа:
 
 ```bash
-pip install -e '.[dubbing]'   # ctranslate2 + tokenizers + edge-tts
-# ключи не нужны: перевод локальный, озвучка — бесплатный edge-tts,
-# офлайн-резерв — Silero (локальная MIT-модель, требует torch)
+pip install -e '.[dubbing]'   # ctranslate2 + tokenizers + edge-tts + omegaconf
+# ключи не нужны: перевод локальный, озвучка — бесплатный edge-tts.
+# Офлайн-резерв Silero (MIT, ~0.65 ГБ) ставится отдельно:
+pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
 | Шаг | Модуль | Что делает |
@@ -107,7 +108,7 @@ pip install -e '.[dubbing]'   # ctranslate2 + tokenizers + edge-tts
 
 Спайк произношения (мат, английские термины, числительные, ник) — `python scripts/tts_spike.py --provider edge|silero`; ключ не нужен, нужно прослушивание.
 
-edge-tts — неофициальный API и иногда закрывает соединение пачками (close code 1006 на ~15 с, потом снова работает). Пауза между попытками растёт: 0.5 / 1.0 / 2.0 / 4.0 с, поэтому на боевой машине ставьте `dubbing.retries: 5` и держите Silero установленным (`pip install torch` + `.[dubbing]`) как реальный офлайн-резерв.
+edge-tts — неофициальный API и иногда закрывает соединение пачками (close code 1006 на ~15 с, потом снова работает). Пауза между попытками растёт: 0.5 / 1.0 / 2.0 / 4.0 с, поэтому на боевой машине ставьте `dubbing.retries: 5` и держите Silero установленным как реальный офлайн-резерв. Голоса Silero v5 — `ru_dmitriy` / `ru_albina`; старые `aidar` / `baya` модель отвергает.
 
 ## Живой парсер без ключей Twitch
 

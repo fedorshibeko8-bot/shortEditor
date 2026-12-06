@@ -99,8 +99,8 @@ async def test_stub_provider_returns_path_and_duration(tmp_path: Path) -> None:
 
     assert result[0].duration_sec == 1.25
     assert result[0].path.is_file()
-    # A stub is not the configured primary provider, so it gets fallback voices.
-    assert result[1:] == ("stub", "aidar")
+    # An unrecognised provider falls through to the edge voice family.
+    assert result[1:] == ("stub", "ru-RU-DmitryNeural")
 
 
 @pytest.mark.asyncio
@@ -113,7 +113,7 @@ async def test_fallback_to_second_provider_on_failure(tmp_path: Path) -> None:
     ).synthesize("Привет", gender="female")
 
     assert provider == "silero"
-    assert voice == "baya"
+    assert voice == "ru_albina"
     assert primary.calls == 3
     assert fallback.calls == 1
     assert audio.path.is_file()
@@ -137,21 +137,13 @@ def test_paid_providers_are_rejected_by_config() -> None:
 
 
 def test_voices_come_from_config_for_both_providers() -> None:
-    cfg = config(
-        tts=AppConfig().dubbing.tts.model_copy(
-            update={
-                "voice_male": "ru-RU-DmitryNeural",
-                "voice_female": "ru-RU-SvetlanaNeural",
-                "fallback_voice_male": "aidar",
-                "fallback_voice_female": "baya",
-            }
-        )
-    )
+    # Use the shipped defaults: v5 rejects the old v3/v4 IDs (aidar/baya).
+    cfg = AppConfig().dubbing
 
     assert voice_for(cfg, "edge", "male") == "ru-RU-DmitryNeural"
     assert voice_for(cfg, "edge", "female") == "ru-RU-SvetlanaNeural"
-    assert voice_for(cfg, "silero", "male") == "aidar"
-    assert voice_for(cfg, "silero", "female") == "baya"
+    assert voice_for(cfg, "silero", "male") == "ru_dmitriy"
+    assert voice_for(cfg, "silero", "female") == "ru_albina"
 
 
 @pytest.mark.asyncio
@@ -191,6 +183,19 @@ def test_edge_cache_file_carries_the_mp3_suffix(tmp_path: Path) -> None:
     assert provider.suffix == ".mp3"
     assert path.suffix == ".mp3"
     assert path.parent == tmp_path
+
+
+def test_voices_follow_provider_family_when_silero_is_primary() -> None:
+    tts = AppConfig().dubbing.tts.model_copy(
+        update={"provider": "silero", "fallback_provider": "edge"}
+    )
+    cfg = config(tts=tts)
+
+    # Swapping the providers must not send an edge ID to Silero or vice versa.
+    assert voice_for(cfg, "silero", "male") == "ru_dmitriy"
+    assert voice_for(cfg, "silero", "female") == "ru_albina"
+    assert voice_for(cfg, "edge", "male") == "ru-RU-DmitryNeural"
+    assert voice_for(cfg, "edge", "female") == "ru-RU-SvetlanaNeural"
 
 
 def test_retry_delay_backs_off_exponentially_and_is_capped() -> None:
