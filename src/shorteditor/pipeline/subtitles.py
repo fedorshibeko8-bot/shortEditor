@@ -5,7 +5,12 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from shorteditor.core.config import SubtitlesConfig
-from shorteditor.pipeline.text import SubtitleLine
+from shorteditor.pipeline.text import (
+    SubtitleLine,
+    cap_word_timings,
+    split_into_lines,
+)
+from shorteditor.pipeline.transcribe import Word
 
 # Punctuation and symbols that survive generation; everything outside letters,
 # digits, marks and this set (emoji, pictographs, exotic glyphs) is dropped so
@@ -236,3 +241,49 @@ def write_ass(path: str | Path, content: str) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(content, encoding="utf-8", newline="\n")
     return destination
+
+
+def lines_from_segments(
+    segments: Iterable[tuple[float, float, str]],
+    *,
+    max_chars_per_line: int = 25,
+    max_words_per_line: int = 6,
+    max_word_seconds: float = 1.0,
+    pause_gap_seconds: float = 0.6,
+) -> list[SubtitleLine]:
+    """Subtitle lines for a dubbed clip: TTS text on Whisper timecodes.
+
+    Each segment keeps its Whisper `start`/`end`; inside a segment the time is
+    split between words by their length. Timings are never stretched to fit
+    longer text — the text is what was actually synthesized, and long lines are
+    broken, not widened (SPEC-DUBBING §6.6).
+    """
+    words: list[Word] = []
+    for start, end, text in segments:
+        tokens = [token for token in str(text).split() if token]
+        if not tokens:
+            continue
+        span = max(0.0, float(end) - float(start))
+        weights = [max(1, len(token)) for token in tokens]
+        total = sum(weights)
+        cursor = float(start)
+        for index, (token, weight) in enumerate(zip(tokens, weights, strict=True)):
+            last = index == len(tokens) - 1
+            word_end = float(end) if last else round(cursor + span * weight / total, 3)
+            words.append(
+                Word(
+                    round(cursor, 3),
+                    word_end,
+                    token,
+                    pause_before=index == 0,
+                )
+            )
+            cursor = word_end
+    capped = cap_word_timings(
+        words, max_seconds=max_word_seconds, pause_gap_seconds=pause_gap_seconds
+    )
+    return split_into_lines(
+        capped,
+        max_chars_per_line=max_chars_per_line,
+        max_words_per_line=max_words_per_line,
+    )

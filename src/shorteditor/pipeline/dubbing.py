@@ -12,16 +12,18 @@ import json
 import logging
 import shutil
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import Protocol
 
-from shorteditor.core.config import DubbingConfig
+from shorteditor.core.config import DubbingConfig, SubtitlesConfig
 from shorteditor.core.statuses import ClipStatus
 from shorteditor.pipeline.download import CommandRunner, run_command
 from shorteditor.pipeline.mixing import DubMixer
+from shorteditor.pipeline.subtitles import lines_from_segments
+from shorteditor.pipeline.text import SubtitleLine
 from shorteditor.pipeline.transcribe import Word, words_from_json
 from shorteditor.pipeline.translation import TranscriptSegment, TranslatedSegment, Translator
 from shorteditor.pipeline.tts import SynthesizedAudio, probe_duration
@@ -243,15 +245,56 @@ async def assemble_dub(
 def load_dubbing_meta(
     clip_id: str, cache_root: str | Path = DUBBING_CACHE_ROOT
 ) -> dict[str, object] | None:
-    """The block RenderStep merges into `meta.json` (schema_version 2)."""
-    path = Path(cache_root) / clip_id / DUBBING_SIDECAR_FILENAME
-    if not path.is_file():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return payload if isinstance(payload, dict) else None
+    """The block RenderStep merges into `meta.json` (schema_version 2).
+
+    `dubbing_meta.json` is the sidecar; `dubbing.json` is the documented cache
+    artifact with the same payload and is accepted as a fallback.
+    """
+    root = Path(cache_root) / clip_id
+    payload: object = None
+    for name in (DUBBING_SIDECAR_FILENAME, DUBBING_META_FILENAME):
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            return payload
+    return None
+
+
+def dub_subtitle_lines(
+    block: Mapping[str, object], config: SubtitlesConfig
+) -> list[SubtitleLine]:
+    """Subtitle lines built from the *spoken* Russian text, never from Whisper.
+
+    The invariant from D-059: subtitles and TTS must match word for word, so
+    the text comes from `dubbing.json` (`segments[].text`), while the timings
+    stay the Whisper ones stored next to it.
+    """
+    segments: list[tuple[float, float, str]] = []
+    raw = block.get("segments")
+    if isinstance(raw, Sequence):
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            try:
+                start = float(item["start"])
+                end = float(item["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            text = str(item.get("text") or "").strip()
+            if text:
+                segments.append((start, end, text))
+    return lines_from_segments(
+        segments,
+        max_chars_per_line=config.max_chars_per_line,
+        max_words_per_line=config.max_words_per_line,
+        max_word_seconds=config.max_word_seconds,
+        pause_gap_seconds=config.pause_gap_seconds,
+    )
 
 
 class DubStep:

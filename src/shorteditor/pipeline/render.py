@@ -12,7 +12,11 @@ from typing import Protocol
 from shorteditor.core.config import RenderConfig, SubtitlesConfig
 from shorteditor.core.statuses import ClipStatus, RenderStatus
 from shorteditor.pipeline.download import SOURCE_FILENAME, CommandResult, run_command
-from shorteditor.pipeline.dubbing import load_dubbing_meta
+from shorteditor.pipeline.dubbing import (
+    DUBBING_CACHE_ROOT,
+    dub_subtitle_lines,
+    load_dubbing_meta,
+)
 from shorteditor.pipeline.subtitles import build_ass, write_ass
 from shorteditor.pipeline.text import SubtitleLine, override_lines, postprocess
 from shorteditor.pipeline.transcribe import Word, words_from_json
@@ -533,6 +537,7 @@ class RenderStep:
         downloads_directory: str | Path,
         review_notifier: ReviewNotifier | None = None,
         validator: RenderValidator | None = None,
+        dubbing_cache_root: str | Path = DUBBING_CACHE_ROOT,
     ) -> None:
         self.repository = repository
         self.renderer = renderer
@@ -541,6 +546,7 @@ class RenderStep:
         self.downloads_directory = Path(downloads_directory)
         self.review_notifier = review_notifier
         self.validator = validator
+        self.dubbing_cache_root = Path(dubbing_cache_root)
         self._logger = logging.getLogger(__name__)
 
     async def __call__(self, clip_id: str) -> None:
@@ -561,7 +567,7 @@ class RenderStep:
         source = self.downloads_directory / clip_id / SOURCE_FILENAME
         if not source.is_file():
             raise RenderError(f"source video is missing for clip {clip_id}")
-        dubbing_block = load_dubbing_meta(clip_id)
+        dubbing_block = load_dubbing_meta(clip_id, self.dubbing_cache_root)
         audio_track: Path | None = None
         if dubbing_block is not None and dubbing_block.get("mix_path"):
             candidate = Path(str(dubbing_block["mix_path"]))
@@ -570,7 +576,24 @@ class RenderStep:
 
         options = await self.repository.load_render_options(clip_id)
         subtitles_config = effective_subtitles_config(self.subtitles_config, options)
-        lines = build_lines(words, subtitles_config, options)
+        if dubbing_block is not None:
+            # D-059: the dubbed clip speaks Russian TTS, so karaoke over the
+            # English words is wrong — plain lines built from the spoken text.
+            subtitles_config = subtitles_config.model_copy(update={"mode": "lines"})
+            lines = dub_subtitle_lines(dubbing_block, subtitles_config)
+            if options is not None and options.text_override:
+                self._logger.warning(
+                    "render_text_override_ignored_for_dubbed_clip",
+                    extra={
+                        "event": "render_text_override_ignored_for_dubbed_clip",
+                        "clip_id": clip_id,
+                        "stage": "rendering",
+                    },
+                )
+            if not lines:
+                raise RenderError(f"dubbing block for {clip_id} has no spoken segments")
+        else:
+            lines = build_lines(words, subtitles_config, options)
 
         record = await self._undelivered_render(clip_id)
         if record is None:
