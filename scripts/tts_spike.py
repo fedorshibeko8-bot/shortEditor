@@ -45,7 +45,11 @@ async def _silero_file(text: str, voice: str, path: Path) -> None:
     except ImportError as exc:
         raise SystemExit("Silero needs torch: pip install .[dubbing] && pip install torch") from exc
     model, _ = torch.hub.load(
-        "snakers4/silero-models", "silero_tts", language="ru", model="v5_cis_base_nostress"
+        "snakers4/silero-models",
+        "silero_tts",
+        language="ru",
+        speaker="v5_cis_base_nostress",
+        trust_repo=True,
     )
     model.save_wav(text=text, speaker=voice, sample_rate=48000, audio_path=str(path))
 
@@ -80,15 +84,17 @@ async def main() -> None:
     parser.add_argument(
         "--voice",
         default=None,
-        help="override provider voice; defaults to ru-RU-DmitryNeural / aidar",
+        help="override provider voice; defaults to ru-RU-DmitryNeural / ru_dmitriy",
     )
     args = parser.parse_args()
-    voice = args.voice or ("ru-RU-DmitryNeural" if args.provider == "edge" else "aidar")
+    voice = args.voice or ("ru-RU-DmitryNeural" if args.provider == "edge" else "ru_dmitriy")
 
     args.out.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, object] = {"provider": args.provider, "voice": voice, "samples": []}
     for name, text in PHRASES.items():
-        path = args.out / f"{name}_{args.provider}.wav"
+        # Communicate.save() writes MP3; Silero writes WAV. Keep the truth in the name.
+        suffix = ".mp3" if args.provider == "edge" else ".wav"
+        path = args.out / f"{name}_{args.provider}{suffix}"
         if args.provider == "edge":
             await _edge_file(text, voice, path)
         else:

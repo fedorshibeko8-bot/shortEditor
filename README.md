@@ -90,9 +90,10 @@ python scripts/demo_run.py --asr real          # настоящий faster-whisp
 Англоязычный клип проходит `transcribing → dubbing → rendering`. Шаги дубляжа:
 
 ```bash
-pip install -e '.[dubbing]'   # ctranslate2 + tokenizers + edge-tts
-# ключи не нужны: перевод локальный, озвучка — бесплатный edge-tts,
-# офлайн-резерв — Silero (локальная MIT-модель, требует torch)
+pip install -e '.[dubbing]'   # ctranslate2 + tokenizers + edge-tts + omegaconf
+# ключи не нужны: перевод локальный, озвучка — бесплатный edge-tts.
+# Офлайн-резерв Silero (MIT, ~0.65 ГБ) ставится отдельно:
+pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
 | Шаг | Модуль | Что делает |
@@ -103,9 +104,11 @@ pip install -e '.[dubbing]'   # ctranslate2 + tokenizers + edge-tts
 | микс | `pipeline/mixing.py` | sidechain-ducking оригинала, два прохода loudnorm (−16 LUFS), fallback на постоянное приглушение |
 | субтитры | `pipeline/subtitles.py` | построчные русские строки из озвученного текста, без караоке |
 
-Всё складывается в `data/dubbing/<clip_id>/` (`translation.json`, `tts/seg_*.wav`, `dub.m4a`, `dubbing.json`); блок `dubbing` попадает в `meta.json` (`schema_version: 2`). Замер на 30-секундном клипе (Windows, синтетический звук вместо провайдера): дубляж 3.9 с, рендер 6.1 с, пик RSS 181 МБ — `python scripts/dubbing_bench.py --seconds 30`.
+Всё складывается в `data/dubbing/<clip_id>/` (`translation.json`, `tts/<hash>.mp3`, `seg_0001.wav`, `dub.m4a`, `dubbing.json`); блок `dubbing` попадает в `meta.json` (`schema_version: 2`). Замер на 30-секундном клипе (Windows, синтетический звук вместо провайдера): дубляж 3.9 с, рендер 6.1 с, пик RSS 181 МБ — `python scripts/dubbing_bench.py --seconds 30`.
 
 Спайк произношения (мат, английские термины, числительные, ник) — `python scripts/tts_spike.py --provider edge|silero`; ключ не нужен, нужно прослушивание.
+
+edge-tts — неофициальный API и иногда закрывает соединение пачками (close code 1006 на ~15 с, потом снова работает). Пауза между попытками растёт: 0.5 / 1.0 / 2.0 / 4.0 с, поэтому на боевой машине ставьте `dubbing.retries: 5` и держите Silero установленным как реальный офлайн-резерв. Голоса Silero v5 — `ru_dmitriy` / `ru_albina`; старые `aidar` / `baya` модель отвергает.
 
 ## Живой парсер без ключей Twitch
 

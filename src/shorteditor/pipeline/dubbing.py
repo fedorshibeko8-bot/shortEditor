@@ -145,32 +145,26 @@ async def fit_duration(
     *,
     runner: CommandRunner = run_command,
 ) -> tuple[Path, float]:
-    """Speed a segment into its slot with `atempo`; never exceed 1.15/0.85."""
+    """Speed a segment into its slot with `atempo`; never exceed 1.15/0.85.
+
+    A segment that already fits its slot is passed through untouched only when it
+    is already PCM WAV: edge-tts writes MP3, and copying MP3 bytes into the
+    documented `seg_0001.wav` name would make the extension lie. In that case the
+    file is re-encoded once with no `atempo` at all.
+    """
     current = await probe_duration(path, config.tts, runner)
     if slot_sec <= 0:
         raise DubError("segment slot must be positive")
     rate = min(config.tts.max_atempo, max(config.tts.min_atempo, current / slot_sec))
-    if abs(rate - 1.0) < 0.01:
+    fits = abs(rate - 1.0) < 0.01
+    if fits and path.suffix.lower() == ".wav":
         return path, 1.0
     destination.parent.mkdir(parents=True, exist_ok=True)
-    result = await runner(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-y",
-            "-i",
-            str(path),
-            "-af",
-            f"atempo={rate:.4f}",
-            "-ar",
-            str(config.tts.sample_rate),
-            str(destination),
-        ],
-        config.tts.timeout_seconds,
-    )
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(path)]
+    if not fits:
+        args.extend(["-af", f"atempo={rate:.4f}"])
+    args.extend(["-ar", str(config.tts.sample_rate), str(destination)])
+    result = await runner(args, config.tts.timeout_seconds)
     if result.returncode != 0:
         raise DubError(f"atempo failed for {path.name}: {result.stderr.strip()[:200]}")
     return destination, rate

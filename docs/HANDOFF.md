@@ -344,8 +344,27 @@ YANDEX_TTS_API_KEY=... .venv312/Scripts/python.exe scripts/tts_spike.py --provid
 Тесты: `test_paid_providers_are_rejected_by_config` (yandex/elevenlabs не проходят валидацию), `test_default_chain_is_free_providers_only` (edge → silero), fallback-тест переведён на edge→Silero. 553 passed, Ruff чистый.
 Осталось: S6-08 — спайк на edge/Silero, живой EN-клип и прослушивание. Ключи и оплата больше не блокеры, остались сеть и уши.
 
-Обновлено: 2026-12-06 · agent (WorkBuddy) · `task/S6-09-free-tts`
-Сделано: по требованию заказчика «никакого Яндекса, всё локально или через бесплатные API» TTS переведён на бесплатную связку (ADR D-064, заменяет выбор провайдера из D-058). `YandexSpeechSynthesizer` и `ElevenLabsSpeechSynthesizer` удалены из `pipeline/tts.py` вместе с HTTP-хелперами и параметром `env`; `DubbingTtsConfig` сужен до `provider: edge | silero`, дефолты — `edge` → `silero`, голоса `ru-RU-DmitryNeural`/`ru-RU-SvetlanaNeural` и `aidar`/`baya`. Перевод остаётся локальным: из схемы убран нереализованный `provider: llm`. Из `.env.example` убраны `YANDEX_TTS_API_KEY` и `ELEVENLABS_API_KEY` — ключей в проекте больше нет.
-Документация: SPEC-DUBBING §6/§6.6/§7.6/§13 переписаны под бесплатные варианты (раздел стоимости теперь про 0 ₽ и риск неофициального API), ARCHITECTURE, README, TASKS (S6-03/S6-08), HANDOFF-таблица решений. `scripts/tts_spike.py` принимает `--provider edge|silero` и не требует ключа.
-Тесты: `test_paid_providers_are_rejected_by_config` (yandex/elevenlabs не проходят валидацию), `test_default_chain_is_free_providers_only` (edge → silero), fallback-тест переведён на edge→Silero. 553 passed, Ruff чистый.
-Осталось: S6-08 — спайк на edge/Silero, живой EN-клип и прослушивание. Ключи и оплата больше не блокеры, остались сеть и уши.
+Обновлено: 2026-12-01 · agent (WorkBuddy) · `fix/S6-10-tts-mp3-backoff`
+Сделано: живая проверка бесплатного TTS на этом хосте и два бага, которые она вскрыла (ADR D-065). Первый: `EdgeSpeechSynthesizer` наследовал `suffix = ".wav"` от `_FileProvider`, а `edge_tts.Communicate.save()` пишет MP3 — кэш-файл врал о формате. Теперь `suffix = ".mp3"`. Второй: при `atempo ≈ 1.0` `fit_duration()` возвращал кэш-файл как есть, и `DubStep` копировал MP3-байты в `seg_0001.wav`; ffmpeg спасал (декодирует по содержимому), но спецификация §10 обещает WAV. Теперь пропуск без перекодирования только для настоящего PCM WAV, MP3 перекодируется один раз без `atempo`.
+Живые цифры (2026-12-01, этот хост): `edge_tts.list_voices()` — 315 голосов, `ru-RU-DmitryNeural`/`ru-RU-SvetlanaNeural` на месте; `synthesize` фразы «Клатч, GG, no scope — всё в одном эпизоде.» даёт `5ca9a2b279e6ccc360f6.mp3` длиной 4.34 с, `fit_duration` на слот 3.0 с даёт `atempo=1.15`, на слот 4.34 с — `atempo=1.0`, оба результата `pcm_s16le 48000 Гц mono`.
+Главное открытие: edge-tts с этого IP отдаёт `ConnectionClosedBeforeAudio` (close code 1006) пачками. Серия из 10 запросов с паузой 2 с: 7 отказов подряд (~15 с), затем 3 успеха подряд; до этого 8 разных фраз подряд тоже отказывали, а через минуту те же фразы прошли 10/10 — и со свежим соединением, и с общим `aiohttp` коннектором. Значит это не текст, не голос, не `rate` и не переиспользование сокета, а короткое окно троттлинга. Плоская пауза 0.1 с его не переживает, поэтому `retry_delay()` теперь `min(0.5 · 2^(attempt−1), 4.0)` (0.5 / 1.0 / 2.0 / 4.0 с).
+Следствие для продакшена: `dubbing.retries` по умолчанию 3 (0.5 + 1.0 с) окно не перекрывает — на боевой машине ставить 5. Второй провайдер (`silero`) сейчас недоступен: `torch` не установлен, `pip install .[dubbing]` его не тянет. Для реального резерва нужно `pip install torch` + `.[dubbing]` — иначе при блокировке edge дубляж падает целиком, что и наблюдалось.
+Тесты: 4 новых — суффикс `.mp3` у edge-кэша, `retry_delay` с потолком, растущие паузы между попытками (`[0.5, 1.0, 2.0, 4.0]` при `retries: 5`), `fit_duration` для MP3 без `atempo` и пропуск настоящего WAV. 557 passed, Ruff чистый.
+Осталось: S6-08 без изменений (спайк произношения, живой EN-клип, прослушивание). Блокер по сети снят — edge отвечает, но нестабильно.
+
+Обновлено: 2026-12-06 · agent (WorkBuddy) · `fix/S6-10-tts-mp3-backoff`
+Сделано: локальный резерв Silero впервые реально запущен (ADR D-066). До этого он был нерабочим: ни один из пяти этапов не выполнялся.
+
+- **Установка:** `pip install torch --index-url https://download.pytorch.org/whl/cpu` (2.15.0+cpu, колесо 126.6 МБ) + `omegaconf` в extra `dubbing`. Диск: torch 552 МБ, модель 89 МБ, omegaconf 2.3 МБ.
+- **Баг 1:** `torch.hub.load(..., model="v5_cis_base_nostress")` — `model` уже параметр самого `torch.hub.load`, отсюда `load() got multiple values for argument 'model'`. Верно: `speaker="v5_cis_base_nostress", trust_repo=True`.
+- **Баг 2:** hubconf Silero требует `omegaconf`, без него `ModuleNotFoundError` при загрузке.
+- **Баг 3:** v5-пакет возвращает `(model, example_text)`, а не 5-кортеж старых JIT-моделей; берётся первый элемент.
+- **Баг 4:** дефолтные голоса `aidar`/`baya` — это v3/v4, v5 их отвергает. Новые дефолты: `ru_dmitriy` / `ru_albina`.
+- **Баг 5:** `voice_for()` выбирал голос по «основной/reserve», поэтому при `provider: silero` выдавал edge-ID. Теперь по семейству провайдера; тест на поменянные местами провайдеры.
+
+Живой прогон через настоящий `TtsService` с `provider: silero, fallback_provider: silero`: male → `ru_dmitriy`, 2.35 с; female → `ru_albina`, 2.11 с; оба `pcm_s16le 48000 Гц mono`. Загрузка модели 0.7–4.9 с, синтез фразы ~40 знаков 0.1–0.9 с. Технически резерв рабочий; слушательная приёмка — S6-08.
+
+Модель **lion-ai/wilga** рассмотрена и отклонена (ADR D-066): это TTS только для польского (7 голосов) и английского (3), русского нет. Плюсы — 24 МБ ONNX, 5.95M параметров, CPU, ~70× реального времени, свой фронт-энд чисел/дат, без PyTorch; минусы — нет нужного языка и лицензия **CC BY-NC 4.0** (некоммерческая), тогда как Silero `v5_cis_base_nostress` — MIT. Для EN→RU не подходит, предлагать повторно не надо.
+
+Тесты: 558 passed (добавлен тест на выбор голоса при silero как основном), Ruff чистый.
+Осталось: S6-08 — спайк произношения на живых фразах, живой EN-клип и прослушивание.

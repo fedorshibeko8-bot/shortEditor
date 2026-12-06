@@ -337,11 +337,13 @@ class DubbingTtsConfig(BaseModel):
     fallback_provider: Literal["edge", "silero"] = "silero"
     voice_male: str = "ru-RU-DmitryNeural"
     voice_female: str = "ru-RU-SvetlanaNeural"
-    # fallback_provider uses different voice IDs; keep them in config too,
-    # never hardcode a provider-specific voice in the pipeline code.
-    # Silero v5 speakers: aidar/eugene (male), baya/kseniya (female).
-    fallback_voice_male: str = "aidar"
-    fallback_voice_female: str = "baya"
+    # Voice IDs are keyed by provider family, not by primary/fallback order:
+    # edge_* voices go to edge, fallback_* voices go to Silero even when Silero
+    # is configured as the primary provider. Never hardcode them in the code.
+    # Silero v5_cis_base_nostress speakers use the ru_<name> prefix; the older
+    # aidar/baya IDs belong to v3/v4 and are rejected by v5 at synthesis time.
+    fallback_voice_male: str = "ru_dmitriy"
+    fallback_voice_female: str = "ru_albina"
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
     sample_rate: int = Field(default=48000, ge=8000)
     timeout_seconds: float = Field(default=120, ge=1)

@@ -178,9 +178,11 @@ dubbing:
     fallback_provider: silero
     voice_male: ru-RU-DmitryNeural
     voice_female: ru-RU-SvetlanaNeural
-    # Голоса fallback-провайдера: у edge и Silero разные идентификаторы.
-    fallback_voice_male: aidar      # Silero: aidar/eugene
-    fallback_voice_female: baya     # Silero: baya/kseniya
+    # Голоса Silero: выбор не зависит от порядка провайдеров — эти ID используются
+    # для silero и когда он резерв, и когда он основной.
+    # v5_cis_base_nostress принимает только голоса с префиксом ru_.
+    fallback_voice_male: ru_dmitriy   # ещё ru_bogdan, ru_marat, ru_igor
+    fallback_voice_female: ru_albina  # ещё ru_ekaterina, ru_oksana, ru_vika
     speed: 1.0
     sample_rate: 48000
     timeout_seconds: 120

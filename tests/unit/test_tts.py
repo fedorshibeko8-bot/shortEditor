@@ -12,10 +12,12 @@ from shorteditor.core.config import AppConfig, DubbingConfig
 from shorteditor.pipeline.download import CommandResult
 from shorteditor.pipeline.translation import TranscriptSegment
 from shorteditor.pipeline.tts import (
+    EdgeSpeechSynthesizer,
     SynthesizedAudio,
     TtsError,
     TtsService,
     detect_gender,
+    retry_delay,
     voice_for,
 )
 
@@ -97,8 +99,8 @@ async def test_stub_provider_returns_path_and_duration(tmp_path: Path) -> None:
 
     assert result[0].duration_sec == 1.25
     assert result[0].path.is_file()
-    # A stub is not the configured primary provider, so it gets fallback voices.
-    assert result[1:] == ("stub", "aidar")
+    # An unrecognised provider falls through to the edge voice family.
+    assert result[1:] == ("stub", "ru-RU-DmitryNeural")
 
 
 @pytest.mark.asyncio
@@ -111,7 +113,7 @@ async def test_fallback_to_second_provider_on_failure(tmp_path: Path) -> None:
     ).synthesize("Привет", gender="female")
 
     assert provider == "silero"
-    assert voice == "baya"
+    assert voice == "ru_albina"
     assert primary.calls == 3
     assert fallback.calls == 1
     assert audio.path.is_file()
@@ -135,21 +137,13 @@ def test_paid_providers_are_rejected_by_config() -> None:
 
 
 def test_voices_come_from_config_for_both_providers() -> None:
-    cfg = config(
-        tts=AppConfig().dubbing.tts.model_copy(
-            update={
-                "voice_male": "ru-RU-DmitryNeural",
-                "voice_female": "ru-RU-SvetlanaNeural",
-                "fallback_voice_male": "aidar",
-                "fallback_voice_female": "baya",
-            }
-        )
-    )
+    # Use the shipped defaults: v5 rejects the old v3/v4 IDs (aidar/baya).
+    cfg = AppConfig().dubbing
 
     assert voice_for(cfg, "edge", "male") == "ru-RU-DmitryNeural"
     assert voice_for(cfg, "edge", "female") == "ru-RU-SvetlanaNeural"
-    assert voice_for(cfg, "silero", "male") == "aidar"
-    assert voice_for(cfg, "silero", "female") == "baya"
+    assert voice_for(cfg, "silero", "male") == "ru_dmitriy"
+    assert voice_for(cfg, "silero", "female") == "ru_albina"
 
 
 @pytest.mark.asyncio
@@ -178,6 +172,52 @@ async def test_timeout_is_a_failed_attempt(tmp_path: Path) -> None:
     with pytest.raises(TtsError, match="all TTS providers failed"):
         await tts.synthesize("Привет")
     assert stub.calls == 3
+
+
+def test_edge_cache_file_carries_the_mp3_suffix(tmp_path: Path) -> None:
+    """`Communicate.save()` writes MP3, so a `.wav` name would lie about content."""
+    provider = EdgeSpeechSynthesizer(AppConfig().dubbing.tts, tmp_path)
+
+    path = provider._path("Привет", "ru-RU-DmitryNeural", "ru", 1.0)
+
+    assert provider.suffix == ".mp3"
+    assert path.suffix == ".mp3"
+    assert path.parent == tmp_path
+
+
+def test_voices_follow_provider_family_when_silero_is_primary() -> None:
+    tts = AppConfig().dubbing.tts.model_copy(
+        update={"provider": "silero", "fallback_provider": "edge"}
+    )
+    cfg = config(tts=tts)
+
+    # Swapping the providers must not send an edge ID to Silero or vice versa.
+    assert voice_for(cfg, "silero", "male") == "ru_dmitriy"
+    assert voice_for(cfg, "silero", "female") == "ru_albina"
+    assert voice_for(cfg, "edge", "male") == "ru-RU-DmitryNeural"
+    assert voice_for(cfg, "edge", "female") == "ru-RU-SvetlanaNeural"
+
+
+def test_retry_delay_backs_off_exponentially_and_is_capped() -> None:
+    assert [retry_delay(attempt) for attempt in range(1, 7)] == [0.5, 1.0, 2.0, 4.0, 4.0, 4.0]
+
+
+@pytest.mark.asyncio
+async def test_retries_pause_with_growing_backoff(tmp_path: Path) -> None:
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    stub = StubProvider("stub", tmp_path, fail=99)
+    tts = service(tmp_path, [("stub", stub)], config(retries=5), sleep=fake_sleep)
+
+    with pytest.raises(TtsError, match="all TTS providers failed"):
+        await tts.synthesize("Привет")
+
+    assert stub.calls == 5
+    # No pause after the last attempt: there is nothing left to wait for.
+    assert delays == [0.5, 1.0, 2.0, 4.0]
 
 
 @pytest.mark.asyncio
