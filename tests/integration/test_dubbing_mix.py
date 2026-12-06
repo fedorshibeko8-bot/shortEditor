@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -12,6 +13,11 @@ from shorteditor.core.config import AppConfig
 from shorteditor.pipeline.download import run_command
 from shorteditor.pipeline.mixing import DubMixer
 from shorteditor.pipeline.render import FfmpegRenderer, build_render_command
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg and ffprobe are required",
+)
 
 
 def _ffmpeg(*args: str) -> None:
