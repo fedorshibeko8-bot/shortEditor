@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import shutil
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -111,40 +110,6 @@ def segments_from_words(
     return result
 
 
-def merge_incomplete_segments(
-    segments: Sequence[TranscriptSegment],
-    *,
-    max_gap: float = 0.25,
-    max_chars: int = 180,
-    max_seconds: float = 14.0,
-) -> list[TranscriptSegment]:
-    """Join adjacent slots that Whisper split mid-sentence.
-
-    `segments_from_words` splits on any pause, which produced slots like
-    «...things I saw in» + «my shop.». Translating those independently loses
-    the object of the sentence («магнитных стриптизерш» instead of «полосок для
-    носа»). Merge only when the gap is tiny and the previous slot does not end
-    a sentence; a real pause or punctuation still starts a new slot.
-    """
-    result: list[TranscriptSegment] = []
-    for segment in segments:
-        if result:
-            previous = result[-1]
-            gap = segment.start - previous.end
-            ends_sentence = previous.text.rstrip().endswith((".", "!", "?", "…"))
-            combined = f"{previous.text} {segment.text}".strip()
-            if (
-                gap <= max_gap
-                and not ends_sentence
-                and len(combined) <= max_chars
-                and segment.end - previous.start <= max_seconds
-            ):
-                result[-1] = TranscriptSegment(previous.start, segment.end, combined)
-                continue
-        result.append(segment)
-    return result
-
-
 def shorten_text(text: str, max_chars: int) -> str:
     """Remove fillers first, then cut on a word boundary; never invent text."""
     tokens = text.split()
@@ -172,118 +137,6 @@ def shorten_text(text: str, max_chars: int) -> str:
     return " ".join(shortened) + "…"
 
 
-CLAUSE_PAUSE_SEC = 0.06
-SENTENCE_PAUSE_SEC = 0.12
-_SENTENCE_ENDINGS = ".!?…"
-_CLAUSE_SPLIT = re.compile(r"[^,;:—–]+(?:[,;:—–]+|$)")
-
-
-def split_clauses(text: str, *, max_chars: int = 48, min_chars: int = 14) -> list[str]:
-    """Cut one translated segment into clauses that can be spoken separately.
-
-    A 120-character slot read in one breath has flat prosody and needs `atempo`
-    to fit. Two or three short clauses keep their own intonation contours and a
-    natural pause at the comma. Punctuation stays attached to its clause so the
-    pauses land where the Russian text puts them.
-    """
-    raw = [part.strip() for part in _CLAUSE_SPLIT.findall(text) if part.strip()]
-    merged: list[str] = []
-    for part in raw:
-        if merged and (len(merged[-1]) < min_chars or len(part) < min_chars):
-            merged[-1] = f"{merged[-1]} {part}".strip()
-            continue
-        merged.append(part)
-    if not merged:
-        return [text.strip()]
-    result: list[str] = []
-    for part in merged:
-        while len(part) > max_chars:
-            cut = part.rfind(" ", 0, max_chars)
-            if cut <= 0:
-                break
-            result.append(part[:cut].strip())
-            part = part[cut:].strip()
-        if part:
-            result.append(part)
-    return result if len(result) > 1 else [text.strip()]
-
-
-def pause_after(clause: str) -> float:
-    """Silence to insert after a clause: a comma is a breath, a full stop is a beat."""
-    stripped = clause.rstrip()
-    while stripped.endswith(("»", "«", '"', "'")):
-        stripped = stripped[:-1].rstrip()
-    if stripped.endswith(tuple(_SENTENCE_ENDINGS)):
-        return SENTENCE_PAUSE_SEC
-    return CLAUSE_PAUSE_SEC
-
-
-def concat_command(
-    pieces: Sequence[tuple[Path, float]],
-    destination: Path,
-    sample_rate: int = 48000,
-) -> list[str]:
-    """Join clause files end to end, inserting each piece's trailing pause.
-
-    Each clause is trimmed of the ~0.25 s of silence Piper puts before and after
-    an utterance: five clauses would otherwise add more than two seconds of dead
-    air and force a 1.15× speed-up to fit the slot. The pause between clauses is
-    the one we insert here, not whatever the model left behind.
-    """
-    if not pieces:
-        raise DubError("no clause audio to join")
-    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
-    for path, _ in pieces:
-        args.extend(["-i", str(path)])
-    trim = (
-        "silenceremove=start_periods=1:start_threshold=-45dB,"
-        "areverse,"
-        "silenceremove=start_periods=1:start_threshold=-45dB,"
-        "areverse"
-    )
-    filters: list[str] = []
-    chain: list[str] = []
-    for index, (_, gap) in enumerate(pieces):
-        filters.append(
-            f"[{index}:a]aresample={sample_rate},"
-            f"aformat=sample_fmts=s16:channel_layouts=mono,{trim}[a{index}]"
-        )
-        chain.append(f"[a{index}]")
-        if index < len(pieces) - 1 and gap > 0:
-            filters.append(f"anullsrc=r={sample_rate}:cl=mono:d={gap:.3f}[g{index}]")
-            chain.append(f"[g{index}]")
-    filters.append(f"{''.join(chain)}concat=n={len(chain)}:v=0:a=1[out]")
-    args.extend(
-        [
-            "-filter_complex",
-            ";".join(filters),
-            "-map",
-            "[out]",
-            "-c:a",
-            "pcm_s16le",
-            "-ar",
-            str(sample_rate),
-            str(destination),
-        ]
-    )
-    return args
-
-
-async def concat_clauses(
-    pieces: Sequence[tuple[Path, float]],
-    destination: Path,
-    sample_rate: int = 48000,
-    timeout: float = 120.0,
-    *,
-    runner: CommandRunner = run_command,
-) -> Path:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    result = await runner(concat_command(pieces, destination, sample_rate), timeout)
-    if result.returncode != 0:
-        raise DubError(f"clause concat failed: {result.stderr.strip()[:300]}")
-    return destination
-
-
 async def fit_duration(
     path: Path,
     slot_sec: float,
@@ -294,12 +147,6 @@ async def fit_duration(
 ) -> tuple[Path, float]:
     """Speed a segment into its slot with `atempo`; never exceed 1.15/0.85.
 
-    Slowing speech down to fill a slot (`stretch_to_slot`) is off by default
-    (D-069): Russian is shorter than English, so nearly every segment was being
-    stretched towards 0.85 and the dub sounded slurred. Unused time is padded
-    with silence instead — the next segment still starts at its own Whisper
-    timestamp, so nothing drifts.
-
     A segment that already fits its slot is passed through untouched only when it
     is already PCM WAV: edge-tts writes MP3, and copying MP3 bytes into the
     documented `seg_0001.wav` name would make the extension lie. In that case the
@@ -308,11 +155,8 @@ async def fit_duration(
     current = await probe_duration(path, config.tts, runner)
     if slot_sec <= 0:
         raise DubError("segment slot must be positive")
-    floor = config.tts.min_atempo if config.tts.stretch_to_slot else 1.0
-    rate = min(config.tts.max_atempo, max(floor, current / slot_sec))
-    # A 1 % tolerance was too wide: a 5.07 s segment in a 5.02 s slot was called
-    # "fits", skipped `atempo`, then had a whole clause cut out of its text.
-    fits = abs(rate - 1.0) < 1e-3
+    rate = min(config.tts.max_atempo, max(config.tts.min_atempo, current / slot_sec))
+    fits = abs(rate - 1.0) < 0.01
     if fits and path.suffix.lower() == ".wav":
         return path, 1.0
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -495,7 +339,7 @@ class DubStep:
         if stored is None:
             raise DubError(f"clip {clip_id} has no stored transcript")
         words = words_from_json(stored)
-        segments = merge_incomplete_segments(segments_from_words(words))
+        segments = segments_from_words(words)
         if not segments:
             raise DubError(f"clip {clip_id} has an empty transcript")
 
@@ -523,12 +367,10 @@ class DubStep:
         fitted: list[DubbedSegment] = []
         shortenings = 0
         for index, segment in enumerate(translated):
+            audio, provider, voice = await tts.synthesize(segment.text, gender=decision.gender)
             slot = max(0.2, segment.end - segment.start)
-            spoken, provider, voice = await self._speak(
-                tts, segment.text, decision.gender, workdir, index
-            )
             path, atempo = await fit_duration(
-                spoken,
+                audio.path,
                 slot,
                 self.config,
                 workdir / f"seg_{index + 1:04d}_tempo.wav",
@@ -542,11 +384,9 @@ class DubStep:
                 candidate = shorten_text(text, max(12, int(len(text) * 0.75)))
                 if candidate == text:
                     break
-                # Do not carry `voice` into the retry: if the first attempt fell
-                # back to the other provider, its voice ID is invalid here and
-                # that provider would be rejected too. Each provider resolves
-                # its own canonical voice from config.
-                audio, provider, voice = await tts.synthesize(candidate, gender=decision.gender)
+                audio, provider, voice = await tts.synthesize(
+                    candidate, gender=decision.gender, voice=voice
+                )
                 path, tempo = await fit_duration(
                     audio.path,
                     slot,
@@ -664,42 +504,6 @@ class DubStep:
                 "duration_ms": round((time.monotonic() - started) * 1000),
             },
         )
-
-    async def _speak(
-        self,
-        tts: _TtsLike,
-        text: str,
-        gender: str,
-        workdir: Path,
-        index: int,
-    ) -> tuple[Path, str, str]:
-        """One segment's audio, spoken clause by clause when it is long enough.
-
-        Each clause is synthesised on its own and joined with a short pause, so a
-        long run-on line gets several intonation contours instead of one flat
-        monotone reading. The joined file then goes through `fit_duration` as a
-        single segment, so timings, drift and the subtitle invariant are
-        unchanged.
-        """
-        clauses = split_clauses(text, max_chars=self.config.tts.clause_max_chars)
-        if len(clauses) == 1:
-            audio, provider, voice = await tts.synthesize(text, gender=gender)
-            return audio.path, provider, voice
-        pieces: list[tuple[Path, float]] = []
-        provider = voice = ""
-        for position, clause in enumerate(clauses):
-            audio, provider, voice = await tts.synthesize(clause, gender=gender)
-            gap = 0.0 if position == len(clauses) - 1 else pause_after(clause)
-            pieces.append((audio.path, gap))
-        target = workdir / f"seg_{index + 1:04d}_clauses.wav"
-        await concat_clauses(
-            pieces,
-            target,
-            self.config.tts.sample_rate,
-            self.config.tts.timeout_seconds,
-            runner=self._runner,
-        )
-        return target, provider, voice
 
     async def _clip_duration(self, source: Path, segments: Sequence[TranslatedSegment]) -> float:
         if source.is_file():

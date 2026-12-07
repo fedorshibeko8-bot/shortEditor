@@ -90,8 +90,7 @@ python scripts/demo_run.py --asr real          # настоящий faster-whisp
 Англоязычный клип проходит `transcribing → dubbing → rendering`. Шаги дубляжа:
 
 ```bash
-pip install -e '.[dubbing]'   # ctranslate2 + sentencepiece + edge-tts + omegaconf
-python scripts/prepare_translation_model.py  # один раз: opus-mt-en-ru → CT2 int8 (78 МБ)
+pip install -e '.[dubbing]'   # ctranslate2 + tokenizers + edge-tts + omegaconf
 # ключи не нужны: перевод локальный, озвучка — бесплатный edge-tts.
 # Офлайн-резерв Silero (MIT, ~0.65 ГБ) ставится отдельно:
 pip install torch --index-url https://download.pytorch.org/whl/cpu

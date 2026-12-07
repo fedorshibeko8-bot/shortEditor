@@ -44,14 +44,11 @@ nsfw = [
 # Локальный перевод (S6-02) и TTS (S6-03). Silero/torch ставятся вручную,
 # только для офлайн-режима: модель MIT v5_cis_base_nostress.
 # omegaconf нужен hubconf Silero при загрузке модели через torch.hub.
-# sentencepiece — токенизатор OPUS-MT: CT2-перевод требует EOS `</s>` в исходнике.
 dubbing = [
   "ctranslate2>=4,<5",
   "tokenizers>=0.15",
-  "sentencepiece>=0.2,<1",
   "edge-tts>=7,<8",
   "omegaconf>=2.3,<3",
-  "piper-tts>=1.9,<2",
 ]
 dev = [
   "ruff>=0.11,<1",

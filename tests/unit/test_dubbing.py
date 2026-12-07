@@ -13,17 +13,13 @@ from shorteditor.pipeline.dubbing import (
     DubbedSegment,
     DubStep,
     assemble_command,
-    concat_command,
     fit_duration,
-    merge_incomplete_segments,
-    pause_after,
     segments_from_words,
     shorten_text,
-    split_clauses,
 )
 from shorteditor.pipeline.render import FitOutcome, build_render_meta
 from shorteditor.pipeline.transcribe import TranscribeStep, Word, words_to_json
-from shorteditor.pipeline.translation import TranscriptSegment, TranslatedSegment
+from shorteditor.pipeline.translation import TranslatedSegment
 from shorteditor.pipeline.tts import SynthesizedAudio
 from shorteditor.storage.database import initialize_database
 from shorteditor.storage.repository import ClipRepository
@@ -52,7 +48,6 @@ class StubTts:
         self.tmp_path = tmp_path
         self.tmp_path.mkdir(parents=True, exist_ok=True)
         self.calls: list[str] = []
-        self.voices: list[str | None] = []
 
     def detect_gender(self, channel_login: str, audio_paths: list[Path]) -> object:
         class Decision:
@@ -72,7 +67,6 @@ class StubTts:
         voice: str | None = None,
     ) -> tuple[SynthesizedAudio, str, str]:
         self.calls.append(text)
-        self.voices.append(voice)
         path = self.tmp_path / f"tts-{len(self.calls)}.wav"
         path.write_bytes(b"RIFF" + bytes(100))
         return SynthesizedAudio(path, 1.0), "stub", "filipp"
@@ -96,33 +90,6 @@ def test_segments_from_words_keep_pauses_and_order() -> None:
     assert [item.text for item in segments] == ["hey guys", "no scope"]
 
 
-def test_merge_incomplete_segments_joins_a_split_sentence() -> None:
-    segments = [
-        TranscriptSegment(9.8, 14.7, "I saw in"),
-        TranscriptSegment(14.7, 15.26, "my shop."),
-        TranscriptSegment(16.22, 17.92, "It's already out of style."),
-    ]
-
-    merged = merge_incomplete_segments(segments)
-
-    assert [(item.start, item.end, item.text) for item in merged] == [
-        (9.8, 15.26, "I saw in my shop."),
-        (16.22, 17.92, "It's already out of style."),
-    ]
-
-
-def test_merge_incomplete_segments_respects_sentence_end_and_long_gap() -> None:
-    segments = [
-        TranscriptSegment(0.0, 1.0, "Done."),
-        TranscriptSegment(1.0, 1.5, "Next"),
-        TranscriptSegment(2.0, 2.5, "Later"),
-    ]
-
-    merged = merge_incomplete_segments(segments)
-
-    assert [item.text for item in merged] == ["Done.", "Next", "Later"]
-
-
 def test_shorten_text_drops_fillers_and_cuts_on_word_boundary() -> None:
     assert shorten_text("ну как бы всё хорошо", 40) == "всё хорошо"
     assert shorten_text("один два три четыре пять", 12) == "один два…"
@@ -141,108 +108,6 @@ def test_assemble_command_delays_each_segment_without_overlap() -> None:
     assert "amix=inputs=2" in " ".join(command)
     assert "atrim=0:1.000" in " ".join(command)
     assert command[-1] == "dub.m4a"
-
-
-def test_split_clauses_keeps_punctuation_and_merges_stumps() -> None:
-    text = "Ладно, не будь стервой, не будь стервой, я тебя ударю, не будь сукой."
-
-    clauses = split_clauses(text, max_chars=48)
-
-    # «Ладно,» is too short to stand alone and is folded into its neighbour.
-    assert clauses == ["Ладно, не будь стервой,", "не будь стервой, я тебя ударю,", "не будь сукой."]
-    assert " ".join(clauses) == text
-
-
-def test_split_clauses_leaves_a_single_breath_alone() -> None:
-    assert split_clauses("Коротко.") == ["Коротко."]
-    assert split_clauses("Дай мне мои деньги!") == ["Дай мне мои деньги!"]
-
-
-def test_split_clauses_hard_splits_a_run_on_clause() -> None:
-    text = "и снова послал тебя и снова послал тебя и снова послал тебя"
-
-    clauses = split_clauses(text, max_chars=24)
-
-    assert len(clauses) > 1
-    assert all(len(clause) <= 24 for clause in clauses)
-    assert " ".join(clauses) == text
-
-
-def test_pause_after_separates_a_comma_from_a_full_stop() -> None:
-    assert pause_after("не будь стервой,") == 0.06
-    assert pause_after("не будь сукой.") == 0.12
-    assert pause_after("дай мне деньги!»") == 0.12
-
-
-def test_concat_command_inserts_silence_between_clauses() -> None:
-    pieces = [
-        (Path("a.wav"), 0.06),
-        (Path("b.wav"), 0.12),
-        (Path("c.wav"), 0.0),
-    ]
-
-    command = concat_command(pieces, Path("seg.wav"), 48000)
-
-    joined = " ".join(command)
-    assert "anullsrc=r=48000:cl=mono:d=0.060" in joined
-    assert "anullsrc=r=48000:cl=mono:d=0.120" in joined
-    # Two gaps between three clauses -> concat sees five inputs.
-    assert "concat=n=5:v=0:a=1" in joined
-    # Piper pads every utterance with ~0.25 s of silence; five clauses of that
-    # would be two seconds of dead air, so each piece is trimmed first.
-    assert joined.count("silenceremove=start_periods=1") == 6
-    assert command[-1] == "seg.wav"
-
-
-@pytest.mark.asyncio
-async def test_short_segment_is_not_stretched_to_fill_its_slot(tmp_path: Path) -> None:
-    """Russian is shorter than English; slowing it to 0.85 made the dub slur (D-069)."""
-    calls: list[list[str]] = []
-
-    async def runner(args: list[str], timeout: float) -> CommandResult:
-        calls.append(args)
-        # 1.2 s of speech in a 2 s slot: the old code stretched it to 0.85.
-        return CommandResult(returncode=0, stdout="1.2\n", stderr="")
-
-    source = tmp_path / "clause.wav"
-    source.write_bytes(b"RIFF" + bytes(100))
-
-    path, rate = await fit_duration(
-        source,
-        2.0,
-        config(),
-        tmp_path / "tempo.wav",
-        runner=runner,  # type: ignore[arg-type]
-    )
-
-    assert rate == 1.0
-    assert path == source
-    assert not any("atempo" in " ".join(call) for call in calls)
-
-
-@pytest.mark.asyncio
-async def test_stretch_to_slot_restores_the_old_behaviour(tmp_path: Path) -> None:
-    calls: list[list[str]] = []
-
-    async def runner(args: list[str], timeout: float) -> CommandResult:
-        calls.append(args)
-        return CommandResult(returncode=0, stdout="1.2\n", stderr="")
-
-    dubbing = config()
-    dubbing.tts = dubbing.tts.model_copy(update={"stretch_to_slot": True})
-    source = tmp_path / "clause.wav"
-    source.write_bytes(b"RIFF" + bytes(100))
-
-    _, rate = await fit_duration(
-        source,
-        2.0,
-        dubbing,
-        tmp_path / "tempo.wav",
-        runner=runner,  # type: ignore[arg-type]
-    )
-
-    assert rate == 0.85
-    assert any("atempo=0.8500" in " ".join(call) for call in calls)
 
 
 @pytest.mark.asyncio
@@ -396,68 +261,6 @@ async def test_dubstep_builds_track_and_moves_to_rendering(tmp_path: Path) -> No
     assert tts.calls == ["ПЕРЕВОД:nice", "ПЕРЕВОД:clutch"]
     dub = await repository.get_dub(clip_id)
     assert dub is not None and dub.version == 1 and dub.status == "done"
-
-
-@pytest.mark.asyncio
-async def test_shortening_does_not_reuse_voice_from_another_provider(tmp_path: Path) -> None:
-    """A retry after fallback must let the next provider pick its own voice."""
-    database_path = tmp_path / "shorteditor.db"
-    await initialize_database(database_path)
-    repository = ClipRepository(database_path)
-    clip_id = "en-fallback"
-    await repository.create_clip(clip_id, language="en", channel_login="streamer")
-    for target in (
-        ClipStatus.SENT_TO_ADMIN,
-        ClipStatus.APPROVED,
-        ClipStatus.DOWNLOADING,
-        ClipStatus.TRANSCRIBING,
-        ClipStatus.DUBBING,
-    ):
-        await repository.transition(clip_id, target)
-    await repository.save_transcript(
-        clip_id,
-        words_to_json([Word(0.0, 1.0, "ну как бы всё хорошо")]),
-    )
-    source = tmp_path / "downloads" / clip_id / "source.mp4"
-    source.parent.mkdir(parents=True)
-    source.write_bytes(b"source")
-
-    async def runner(args: list[str], timeout: float) -> CommandResult:
-        if args[0] == "ffmpeg":
-            if args[-1] == "-":
-                return CommandResult(returncode=0, stdout="", stderr=LOUDNORM_SAMPLE)
-            output = Path(args[-1])
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_bytes(b"RIFF" + bytes(100))
-            return CommandResult(returncode=0, stdout="", stderr="")
-        name = Path(args[-1]).name
-        if name == "source.mp4":
-            duration = "4.0"
-        elif name in {"tts-1.wav", "seg_0001_tempo.wav"}:
-            duration = "2.0"
-        else:
-            duration = "1.0"
-        return CommandResult(returncode=0, stdout=f"{duration}\n", stderr="")
-
-    tts = StubTts(tmp_path / "tts")
-    step = DubStep(
-        repository,
-        StubTranslator(),
-        lambda _: tts,  # type: ignore[arg-type,return-value]
-        config(),
-        cache_root=tmp_path / "cache",
-        downloads_directory=tmp_path / "downloads",
-        audio_directory=tmp_path / "audio",
-        runner=runner,  # type: ignore[arg-type]
-    )
-
-    await step(clip_id)
-
-    assert len(tts.calls) == 2
-    assert tts.calls[0] != tts.calls[1]
-    # The stub returned voice "filipp" on the first call; passing it to the
-    # second provider would get that provider rejected in real life.
-    assert tts.voices == [None, None]
 
 
 class StubTranscriber:

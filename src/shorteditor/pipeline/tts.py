@@ -1,10 +1,9 @@
 """Segmented text-to-speech behind a replaceable provider interface (SPEC-DUBBING §6).
 
-edge-tts (free API) is primary, Silero (local MIT model) and Piper (local MIT
-models, no torch) are offline fallbacks. No paid provider and no API key is
-required. Every provider returns a real file plus the duration measured with
-ffprobe; retries and provider fallback live in :class:`TtsService`, not in the
-pipeline step that assembles the track.
+edge-tts (free API) is primary, Silero (local MIT model) is the offline
+fallback. No paid provider and no API key is required. Every provider returns a
+real file plus the duration measured with ffprobe; retries and provider fallback
+live in :class:`TtsService`, not in the pipeline step that assembles the track.
 """
 
 from __future__ import annotations
@@ -260,106 +259,6 @@ class SileroSpeechSynthesizer(_FileProvider):
         return await self._finish(path)
 
 
-class PiperSpeechSynthesizer(_FileProvider):
-    """Local Piper voice: MIT code and CC0 Russian models, no torch.
-
-    Piper writes 22.05 kHz WAV; the pipeline expects `sample_rate` (48 kHz), so
-    every clip is resampled once. The model is loaded lazily and cached per
-    voice: the first segment pays ~0.1–0.3 s, the rest reuse it.
-    """
-
-    name = "piper"
-    suffix = ".wav"
-
-    def __init__(
-        self,
-        config: DubbingTtsConfig,
-        cache_dir: str | Path,
-        *,
-        runner: CommandRunner = run_command,
-    ) -> None:
-        super().__init__(config, cache_dir, runner=runner)
-        self._voices: dict[str, object] = {}
-
-    def _model_path(self, voice: str) -> Path:
-        path = Path(self.config.piper_models_dir) / f"{voice}.onnx"
-        if not path.is_file():
-            raise TtsError(
-                f"Piper voice {voice!r} is missing at {path}; download it with "
-                f"`python -m piper.download_voices --download-dir "
-                f"{self.config.piper_models_dir} {voice}`"
-            )
-        return path
-
-    def _load(self, voice: str) -> object:
-        if voice in self._voices:
-            return self._voices[voice]
-        try:
-            from piper_tts import PiperVoice
-        except ImportError as exc:  # pragma: no cover - depends on optional extras
-            raise TtsError("Piper needs `pip install .[dubbing]`") from exc
-        try:
-            model = PiperVoice.load(self._model_path(voice))
-        except Exception as exc:
-            raise TtsError(f"Piper voice {voice!r} could not be loaded: {exc}") from exc
-        self._voices[voice] = model
-        return model
-
-    def _write(self, text: str, voice: str, path: Path, speed: float) -> None:
-        from piper_tts import SynthesisConfig
-
-        model = self._load(voice)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with wave.open(str(path), "wb") as wav:
-                model.synthesize_wav(  # type: ignore[attr-defined]
-                    text,
-                    wav,
-                    syn_config=SynthesisConfig(length_scale=1.0 / speed),
-                )
-        except Exception as exc:
-            path.unlink(missing_ok=True)
-            raise TtsError(f"Piper synthesis failed: {exc}") from exc
-
-    async def synthesize(
-        self,
-        text: str,
-        *,
-        voice: str,
-        language: str = "ru",
-        speed: float = 1.0,
-    ) -> SynthesizedAudio:
-        if language != "ru":
-            raise TtsError(f"Piper Russian voice is Russian-only, got {language}")
-        path = self._path(text, voice, language, speed)
-        raw = path.with_name(f"{path.stem}.raw{path.suffix}")
-        await asyncio.to_thread(self._write, text, voice, raw, speed)
-        try:
-            result = await self._runner(
-                [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-nostdin",
-                    "-y",
-                    "-i",
-                    str(raw),
-                    "-ac",
-                    "1",
-                    "-ar",
-                    str(self.config.sample_rate),
-                    str(path),
-                ],
-                self.config.timeout_seconds,
-            )
-            if result.returncode != 0:
-                raise TtsError(f"Piper resample failed: {result.stderr.strip()[:200]}")
-        finally:
-            raw.unlink(missing_ok=True)
-        return await self._finish(path)
-
-
 def voice_for(config: DubbingConfig, provider: str, gender: str) -> str:
     """Pick a voice by provider family, not by who happens to be primary.
 
@@ -370,8 +269,6 @@ def voice_for(config: DubbingConfig, provider: str, gender: str) -> str:
     female = gender == "female"
     if provider == "silero":
         return config.tts.fallback_voice_female if female else config.tts.fallback_voice_male
-    if provider == "piper":
-        return config.tts.piper_voice_female if female else config.tts.piper_voice_male
     return config.tts.voice_female if female else config.tts.voice_male
 
 
@@ -409,23 +306,18 @@ def _frame_f0(frame: Sequence[int], rate: int) -> float | None:
     return rate / best_lag
 
 
-def f0_values(path: Path) -> list[float]:
-    """Pitch estimates for every voiced frame of one WAV file."""
+def estimate_f0(path: Path) -> float | None:
+    """Median pitch over voiced frames of one WAV file."""
     samples, rate = _wav_samples(path)
     if not samples or rate <= 0:
-        return []
+        return None
     frame_size = max(256, int(rate * 0.04))
     hop = max(128, int(rate * 0.02))
-    return [
+    values = [
         value
         for start in range(0, len(samples) - frame_size, hop)
         if (value := _frame_f0(samples[start : start + frame_size], rate)) is not None
     ]
-
-
-def estimate_f0(path: Path) -> float | None:
-    """Median pitch over voiced frames of one WAV file."""
-    values = f0_values(path)
     return statistics.median(values) if values else None
 
 
@@ -434,28 +326,19 @@ def detect_gender(
     channel_login: str,
     audio_paths: Sequence[Path],
 ) -> GenderDecision:
-    """Override → median F0 over voiced frames → male with a warning.
-
-    `DubStep` passes one audio file, so collecting one median *per file* could
-    never reach `MIN_VOICED_SEGMENTS` and every clip silently became male — even
-    when the measured pitch was 220 Hz. Aggregate the frame estimates instead;
-    `MIN_VOICED_SEGMENTS` now guards against a file with almost no voiced audio.
-    Confidence is judged by the distance from the threshold, not by the natural
-    intonation spread within a phrase (which is 35–60 Hz even for a clear voice).
-    """
+    """Override → median F0 over several segments → male with a warning."""
     override = config.voice.overrides.get(channel_login)
     if override:
         return GenderDecision(override, None, False, "override")
     if config.voice.gender_detection in {"male", "female"}:
         return GenderDecision(config.voice.gender_detection, None, False, "config")
 
-    values: list[float] = []
-    for path in audio_paths:
-        values.extend(f0_values(path))
+    values = [value for path in audio_paths if (value := estimate_f0(path)) is not None]
     if len(values) < MIN_VOICED_SEGMENTS:
         return GenderDecision("male", None, True, "f0")
     f0 = statistics.median(values)
-    uncertain = abs(f0 - config.voice.f0_threshold_hz) < F0_SPREAD_HZ
+    spread = statistics.median(abs(value - f0) for value in values)
+    uncertain = spread > F0_SPREAD_HZ
     return GenderDecision(
         "male" if f0 < config.voice.f0_threshold_hz else "female",
         f0,
@@ -496,8 +379,6 @@ class TtsService:
                 provider = EdgeSpeechSynthesizer(self.config.tts, self.cache_dir, runner=runner)
             elif name == "silero":
                 provider = SileroSpeechSynthesizer(self.config.tts, self.cache_dir, runner=runner)
-            elif name == "piper":
-                provider = PiperSpeechSynthesizer(self.config.tts, self.cache_dir, runner=runner)
             else:  # pragma: no cover - Pydantic rejects unknown providers
                 continue
             built.append((name, provider))

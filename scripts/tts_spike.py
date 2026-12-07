@@ -15,12 +15,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import shutil
 import subprocess
 from pathlib import Path
-
-from shorteditor.core.config import AppConfig
-from shorteditor.pipeline.tts import TtsService
 
 PHRASES = {
     "01_profanity": "Ах ты, блядь, чё ты сделал, сука, пиздец как красиво",
@@ -35,25 +31,27 @@ PHRASES = {
 }
 
 
-def _service(provider: str, out: Path) -> TtsService:
-    """Use the same retry/backoff chain as production, not a raw one-shot call.
+async def _edge_file(text: str, voice: str, path: Path) -> None:
+    try:
+        import edge_tts
+    except ImportError as exc:
+        raise SystemExit("edge-tts is missing: pip install .[dubbing]") from exc
+    await edge_tts.Communicate(text, voice, rate="+0%").save(str(path))
 
-    edge-tts closes connections in bursts (D-065); a direct
-    `Communicate.save()` fails the whole spike on a 1006 that the bot itself
-    would ride out.
-    """
-    dubbing = AppConfig().dubbing.model_copy(deep=True)
-    dubbing.tts = dubbing.tts.model_copy(
-        update={"provider": provider, "fallback_provider": provider}
+
+async def _silero_file(text: str, voice: str, path: Path) -> None:
+    try:
+        import torch
+    except ImportError as exc:
+        raise SystemExit("Silero needs torch: pip install .[dubbing] && pip install torch") from exc
+    model, _ = torch.hub.load(
+        "snakers4/silero-models",
+        "silero_tts",
+        language="ru",
+        speaker="v5_cis_base_nostress",
+        trust_repo=True,
     )
-    return TtsService(dubbing, clip_id=f"spike-{provider}", cache_root=out / "cache", attempts=5)
-
-
-async def _synthesize(service: TtsService, text: str, voice: str, path: Path) -> None:
-    audio, _, used_voice = await service.synthesize(text, voice=voice)
-    if used_voice != voice:  # pragma: no cover - defensive, service honours override
-        raise SystemExit(f"requested voice {voice}, got {used_voice}")
-    shutil.copyfile(audio.path, path)
+    model.save_wav(text=text, speaker=voice, sample_rate=48000, audio_path=str(path))
 
 
 def _duration(path: Path) -> float | None:
@@ -92,13 +90,15 @@ async def main() -> None:
     voice = args.voice or ("ru-RU-DmitryNeural" if args.provider == "edge" else "ru_dmitriy")
 
     args.out.mkdir(parents=True, exist_ok=True)
-    service = _service(args.provider, args.out)
     manifest: dict[str, object] = {"provider": args.provider, "voice": voice, "samples": []}
     for name, text in PHRASES.items():
         # Communicate.save() writes MP3; Silero writes WAV. Keep the truth in the name.
         suffix = ".mp3" if args.provider == "edge" else ".wav"
         path = args.out / f"{name}_{args.provider}{suffix}"
-        await _synthesize(service, text, voice, path)
+        if args.provider == "edge":
+            await _edge_file(text, voice, path)
+        else:
+            await _silero_file(text, voice, path)
         samples = manifest["samples"]
         assert isinstance(samples, list)
         samples.append(

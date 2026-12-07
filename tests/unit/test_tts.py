@@ -136,7 +136,7 @@ def test_paid_providers_are_rejected_by_config() -> None:
             DubbingTtsConfig(provider=name)
 
 
-def test_voices_come_from_config_for_every_provider() -> None:
+def test_voices_come_from_config_for_both_providers() -> None:
     # Use the shipped defaults: v5 rejects the old v3/v4 IDs (aidar/baya).
     cfg = AppConfig().dubbing
 
@@ -144,20 +144,6 @@ def test_voices_come_from_config_for_every_provider() -> None:
     assert voice_for(cfg, "edge", "female") == "ru-RU-SvetlanaNeural"
     assert voice_for(cfg, "silero", "male") == "ru_dmitriy"
     assert voice_for(cfg, "silero", "female") == "ru_albina"
-    assert voice_for(cfg, "piper", "male") == "ru_RU-dmitri-medium"
-    assert voice_for(cfg, "piper", "female") == "ru_RU-irina-medium"
-
-
-def test_piper_can_be_the_primary_provider_without_loading_a_model(tmp_path: Path) -> None:
-    cfg = config(
-        tts=AppConfig().dubbing.tts.model_copy(
-            update={"provider": "piper", "fallback_provider": "silero"}
-        )
-    )
-
-    tts = TtsService(cfg, clip_id="clip-1", cache_root=tmp_path)
-
-    assert [name for name, _ in tts.providers] == ["piper", "silero"]
 
 
 @pytest.mark.asyncio
@@ -278,17 +264,10 @@ def test_gender_override_and_uncertain_f0(tmp_path: Path) -> None:
     assert detect_gender(cfg, "some_streamer", []).source == "override"
     assert detect_gender(cfg, "some_streamer", []).gender == "female"
 
-    # One audio file is the normal case in DubStep: its voiced frames must be
-    # enough to choose a voice. The old one-median-per-file code always fell
-    # back to male, even for a 220 Hz speaker.
     single = [write_sine(tmp_path / "one.wav", 220)]
     decision = detect_gender(config(), "", single)
-    assert decision.gender == "female"
-    assert decision.uncertain is False
-    assert decision.f0_hz is not None and decision.f0_hz > 200
-
-    borderline = [write_sine(tmp_path / "borderline.wav", 195)]
-    assert detect_gender(config(), "", borderline).uncertain is True
+    assert decision.gender == "male"
+    assert decision.uncertain is True
 
 
 def test_explicit_gender_config_skips_detection() -> None:
