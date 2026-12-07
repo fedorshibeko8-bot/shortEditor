@@ -110,22 +110,10 @@ subtitles:
   outline_color: "&H00000000"
   outline_px: 1              # минимальная обводка (0 = без обводки)
   shadow_px: 0
-  placement: below_video     # below_video | percent | over_video (внутри кадра)
+  placement: below_video     # below_video (под исходником, на размытом фоне) | percent
   margin_v_percent: 60       # только для placement: percent — вертикальный центр блока, 55–65 %
   gap_px: 40                 # отступ от нижней границы исходника до блока субтитров
   bottom_margin_px: 80       # минимальный отступ блока от нижнего края кадра
-  # EN-клипы: в исходнике уже есть английские субтитры, поэтому русские кладём
-  # внутрь кадра, крупнее и на полупрозрачной плашке — иначе получаются две
-  # подписи одновременно (одна на видео, другая на размытой копии снизу).
-  dubbed_placement: over_video
-  dubbed_font_size: 56
-  dubbed_max_chars_per_line: 35
-  dubbed_max_words_per_line: 9
-  dubbed_max_lines: 3
-  dubbed_boxed: true
-  box_color: "&H80000000"
-  box_padding_px: 12
-  over_video_margin_px: 4
   max_chars_per_line: 25
   max_words_per_line: 6
   max_lines: 2
@@ -179,12 +167,6 @@ dubbing:
   glossary:
     "GTA": "ГТА"
     "streamer": "стример"
-    # Marian иногда переводит идиомы буквально. Глоссарий применяется и к
-    # русскому результату (post-processing), поэтому ключи бывают русскими:
-    #   "стриптизерш": "полосок для носа"
-    #   "и трахнул тебя снова": "да пошёл ты"   # ведущее «и » съедает союз
-    # Записи конкретных клипов живут в config.yaml, а не в шаблоне: этот файл
-    # сверяется с умолчаниями в test_config_defaults_match_example_values.
   translation:
     provider: ct2
     model: Helsinki-NLP/opus-mt-en-ru
@@ -192,7 +174,7 @@ dubbing:
     timeout_seconds: 60
     max_chars_per_second: 14
   tts:
-    provider: edge            # edge (бесплатный API) | silero | piper (локально, без torch)
+    provider: edge            # edge (бесплатный API) | silero (локальная MIT-модель)
     fallback_provider: silero
     voice_male: ru-RU-DmitryNeural
     voice_female: ru-RU-SvetlanaNeural
@@ -201,26 +183,12 @@ dubbing:
     # v5_cis_base_nostress принимает только голоса с префиксом ru_.
     fallback_voice_male: ru_dmitriy   # ещё ru_bogdan, ru_marat, ru_igor
     fallback_voice_female: ru_albina  # ещё ru_ekaterina, ru_oksana, ru_vika
-    # Piper: 61 МБ на голос, 22.05 кГц -> 48 кГц, без torch.
-    # Скачать: python -m piper.download_voices --download-dir data/models/piper \
-    #          ru_RU-dmitri-medium ru_RU-irina-medium
-    piper_models_dir: data/models/piper
-    piper_voice_male: ru_RU-dmitri-medium
-    piper_voice_female: ru_RU-irina-medium
     speed: 1.0
     sample_rate: 48000
     timeout_seconds: 120
     ffprobe_binary: ffprobe       # длительность каждого сегмента меряется реально
     max_atempo: 1.15
     min_atempo: 0.85
-    # Растягивать речь под слот нельзя: русский короче английского, и почти
-    # каждый сегмент упирался в 0.85 — дубляж звучал вяло (D-069).
-    # Свободное время слота добивается тишиной, следующий сегмент всё равно
-    # стартует по своей метке Whisper.
-    stretch_to_slot: false
-    # Длинную реплику синтезируем по клаузам (запятая = вдох), а не одним
-    # выдохом: у каждой клаузы своя интонация и меньше подгонки atempo.
-    clause_max_chars: 48
   voice:
     gender_detection: auto
     f0_threshold_hz: 165
