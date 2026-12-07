@@ -13,13 +13,17 @@ from shorteditor.pipeline.dubbing import (
     DubbedSegment,
     DubStep,
     assemble_command,
+    concat_command,
     fit_duration,
+    merge_incomplete_segments,
+    pause_after,
     segments_from_words,
     shorten_text,
+    split_clauses,
 )
 from shorteditor.pipeline.render import FitOutcome, build_render_meta
 from shorteditor.pipeline.transcribe import TranscribeStep, Word, words_to_json
-from shorteditor.pipeline.translation import TranslatedSegment
+from shorteditor.pipeline.translation import TranscriptSegment, TranslatedSegment
 from shorteditor.pipeline.tts import SynthesizedAudio
 from shorteditor.storage.database import initialize_database
 from shorteditor.storage.repository import ClipRepository
@@ -92,6 +96,33 @@ def test_segments_from_words_keep_pauses_and_order() -> None:
     assert [item.text for item in segments] == ["hey guys", "no scope"]
 
 
+def test_merge_incomplete_segments_joins_a_split_sentence() -> None:
+    segments = [
+        TranscriptSegment(9.8, 14.7, "I saw in"),
+        TranscriptSegment(14.7, 15.26, "my shop."),
+        TranscriptSegment(16.22, 17.92, "It's already out of style."),
+    ]
+
+    merged = merge_incomplete_segments(segments)
+
+    assert [(item.start, item.end, item.text) for item in merged] == [
+        (9.8, 15.26, "I saw in my shop."),
+        (16.22, 17.92, "It's already out of style."),
+    ]
+
+
+def test_merge_incomplete_segments_respects_sentence_end_and_long_gap() -> None:
+    segments = [
+        TranscriptSegment(0.0, 1.0, "Done."),
+        TranscriptSegment(1.0, 1.5, "Next"),
+        TranscriptSegment(2.0, 2.5, "Later"),
+    ]
+
+    merged = merge_incomplete_segments(segments)
+
+    assert [item.text for item in merged] == ["Done.", "Next", "Later"]
+
+
 def test_shorten_text_drops_fillers_and_cuts_on_word_boundary() -> None:
     assert shorten_text("ну как бы всё хорошо", 40) == "всё хорошо"
     assert shorten_text("один два три четыре пять", 12) == "один два…"
@@ -110,6 +141,108 @@ def test_assemble_command_delays_each_segment_without_overlap() -> None:
     assert "amix=inputs=2" in " ".join(command)
     assert "atrim=0:1.000" in " ".join(command)
     assert command[-1] == "dub.m4a"
+
+
+def test_split_clauses_keeps_punctuation_and_merges_stumps() -> None:
+    text = "Ладно, не будь стервой, не будь стервой, я тебя ударю, не будь сукой."
+
+    clauses = split_clauses(text, max_chars=48)
+
+    # «Ладно,» is too short to stand alone and is folded into its neighbour.
+    assert clauses == ["Ладно, не будь стервой,", "не будь стервой, я тебя ударю,", "не будь сукой."]
+    assert " ".join(clauses) == text
+
+
+def test_split_clauses_leaves_a_single_breath_alone() -> None:
+    assert split_clauses("Коротко.") == ["Коротко."]
+    assert split_clauses("Дай мне мои деньги!") == ["Дай мне мои деньги!"]
+
+
+def test_split_clauses_hard_splits_a_run_on_clause() -> None:
+    text = "и снова послал тебя и снова послал тебя и снова послал тебя"
+
+    clauses = split_clauses(text, max_chars=24)
+
+    assert len(clauses) > 1
+    assert all(len(clause) <= 24 for clause in clauses)
+    assert " ".join(clauses) == text
+
+
+def test_pause_after_separates_a_comma_from_a_full_stop() -> None:
+    assert pause_after("не будь стервой,") == 0.06
+    assert pause_after("не будь сукой.") == 0.12
+    assert pause_after("дай мне деньги!»") == 0.12
+
+
+def test_concat_command_inserts_silence_between_clauses() -> None:
+    pieces = [
+        (Path("a.wav"), 0.06),
+        (Path("b.wav"), 0.12),
+        (Path("c.wav"), 0.0),
+    ]
+
+    command = concat_command(pieces, Path("seg.wav"), 48000)
+
+    joined = " ".join(command)
+    assert "anullsrc=r=48000:cl=mono:d=0.060" in joined
+    assert "anullsrc=r=48000:cl=mono:d=0.120" in joined
+    # Two gaps between three clauses -> concat sees five inputs.
+    assert "concat=n=5:v=0:a=1" in joined
+    # Piper pads every utterance with ~0.25 s of silence; five clauses of that
+    # would be two seconds of dead air, so each piece is trimmed first.
+    assert joined.count("silenceremove=start_periods=1") == 6
+    assert command[-1] == "seg.wav"
+
+
+@pytest.mark.asyncio
+async def test_short_segment_is_not_stretched_to_fill_its_slot(tmp_path: Path) -> None:
+    """Russian is shorter than English; slowing it to 0.85 made the dub slur (D-069)."""
+    calls: list[list[str]] = []
+
+    async def runner(args: list[str], timeout: float) -> CommandResult:
+        calls.append(args)
+        # 1.2 s of speech in a 2 s slot: the old code stretched it to 0.85.
+        return CommandResult(returncode=0, stdout="1.2\n", stderr="")
+
+    source = tmp_path / "clause.wav"
+    source.write_bytes(b"RIFF" + bytes(100))
+
+    path, rate = await fit_duration(
+        source,
+        2.0,
+        config(),
+        tmp_path / "tempo.wav",
+        runner=runner,  # type: ignore[arg-type]
+    )
+
+    assert rate == 1.0
+    assert path == source
+    assert not any("atempo" in " ".join(call) for call in calls)
+
+
+@pytest.mark.asyncio
+async def test_stretch_to_slot_restores_the_old_behaviour(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    async def runner(args: list[str], timeout: float) -> CommandResult:
+        calls.append(args)
+        return CommandResult(returncode=0, stdout="1.2\n", stderr="")
+
+    dubbing = config()
+    dubbing.tts = dubbing.tts.model_copy(update={"stretch_to_slot": True})
+    source = tmp_path / "clause.wav"
+    source.write_bytes(b"RIFF" + bytes(100))
+
+    _, rate = await fit_duration(
+        source,
+        2.0,
+        dubbing,
+        tmp_path / "tempo.wav",
+        runner=runner,  # type: ignore[arg-type]
+    )
+
+    assert rate == 0.85
+    assert any("atempo=0.8500" in " ".join(call) for call in calls)
 
 
 @pytest.mark.asyncio

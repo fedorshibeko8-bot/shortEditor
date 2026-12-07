@@ -51,6 +51,7 @@ dubbing = [
   "sentencepiece>=0.2,<1",
   "edge-tts>=7,<8",
   "omegaconf>=2.3,<3",
+  "piper-tts>=1.9,<2",
 ]
 dev = [
   "ruff>=0.11,<1",

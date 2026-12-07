@@ -147,7 +147,47 @@ async def test_dubbed_clip_renders_plain_lines_from_spoken_text(tmp_path: Path) 
     assert "привет мир" in ass
     assert "как дела" in ass
     assert "hello" not in ass
+    # D-069: dubbed text is larger, boxed and sits inside the picture.
+    assert "Style: Default,Roboto Medium,56" in ass
+    assert ",3,12,0,5," in ass
+    assert "\\pos(540,1362)" not in ass
     assert await repository.get_status("clip-1") is ClipStatus.SENT_FOR_REVIEW
+
+
+def test_dubbed_lines_do_not_leave_an_orphan_tail() -> None:
+    lines = dub_subtitle_lines(
+        block([(0.0, 5.0, "Пойдемте, я не буду отвлекаться и я не найду копов.")]),
+        SubtitlesConfig(max_chars_per_line=32, max_words_per_line=8),
+    )
+
+    assert [line.text for line in lines] == [
+        "Пойдемте, я не буду",
+        "отвлекаться и я не найду копов.",
+    ]
+    assert all(len(line.text) >= 8 for line in lines)
+
+
+def test_line_break_does_not_strand_a_pronoun() -> None:
+    """«…да пошёл | ты» reads as two thoughts; the DP must break after «ты»."""
+    lines = dub_subtitle_lines(
+        block(
+            [
+                (
+                    0.0,
+                    8.0,
+                    (
+                        "Я надеру тебе задницу, сука, я же по-хорошему, да пошёл ты, "
+                        "и снова пошёл ты, и снова пошёл ты, дай мне мои деньги!"
+                    ),
+                )
+            ]
+        ),
+        SubtitlesConfig(max_chars_per_line=35, max_words_per_line=9),
+    )
+
+    texts = [line.text for line in lines]
+    assert not any(text.startswith("ты") for text in texts[1:]), texts
+    assert "да пошёл ты," in texts[1]
 
 
 @pytest.mark.asyncio

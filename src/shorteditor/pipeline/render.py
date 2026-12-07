@@ -263,15 +263,20 @@ def subtitle_center_y(
     the source is tall enough that no usable gap is left (vertical clips), the
     caller falls back to the percentage position.
     """
-    if config.placement != "below_video":
+    if config.placement == "percent":
         return None
     frame_height = render_config.height
-    _top, bottom = contained_bounds(render_config.width, frame_height, source.width, source.height)
+    top, bottom = contained_bounds(render_config.width, frame_height, source.width, source.height)
+    lines = max(1, block_lines or config.max_lines)
+    half = round(config.font_size * LINE_HEIGHT_RATIO * lines / 2)
+    if config.placement == "over_video":
+        # Inside the picture, near its bottom edge: covers the baked-in English
+        # captions instead of duplicating them on the blurred copy below.
+        center = bottom - config.over_video_margin_px - half
+        return max(top + half, min(bottom - half, center))
     available = frame_height - bottom
     if available < MIN_BELOW_VIDEO_GAP_PX:
         return None
-    lines = max(1, block_lines or config.max_lines)
-    half = round(config.font_size * LINE_HEIGHT_RATIO * lines / 2)
     highest = frame_height - config.bottom_margin_px - half
     preferred = bottom + config.gap_px + half
     if preferred > highest:
@@ -303,6 +308,7 @@ def build_filter_graph(
     *,
     fps: int | None,
     fonts_dir: str | None = None,
+    background_crop_bottom: float = 0.0,
 ) -> str:
     """Blurred full-frame copy + untouched source (contain) + burned-in subtitles."""
     width, height = config.width, config.height
@@ -317,8 +323,16 @@ def build_filter_graph(
         else:
             effect = f"gblur=sigma={blur.sigma}"
         chains.append("[0:v]split=2[bg][fg]")
+        background = "[bg]"
+        if background_crop_bottom > 0:
+            # The source's baked-in English captions are at the very bottom;
+            # blurred at full height they stay readable and fight the Russian
+            # text. Crop that strip before scaling the background.
+            keep = max(0.5, 1.0 - background_crop_bottom)
+            chains.append(f"[bg]crop=iw:trunc(ih*{keep:.4f}/2)*2:0:0[bgcrop]")
+            background = "[bgcrop]"
         chains.append(
-            f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"{background}scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},{effect},setsar=1[bgv]"
         )
         chains.append(
@@ -346,6 +360,7 @@ def build_render_command(
     fps: int | None,
     fonts_dir: str | None = None,
     audio_track: Path | None = None,
+    background_crop_bottom: float = 0.0,
 ) -> list[str]:
     extra_input = ["-i", str(audio_track)] if audio_track is not None else []
     audio_map = ["-map", "1:a"] if audio_track is not None else ["-map", "0:a?"]
@@ -360,7 +375,12 @@ def build_render_command(
         str(source),
         *extra_input,
         "-filter_complex",
-        build_filter_graph(config, fps=fps, fonts_dir=fonts_dir),
+        build_filter_graph(
+            config,
+            fps=fps,
+            fonts_dir=fonts_dir,
+            background_crop_bottom=background_crop_bottom,
+        ),
         "-map",
         "[vout]",
         *audio_map,
@@ -501,6 +521,7 @@ class FfmpegRenderer:
                 fps=fps,
                 fonts_dir=fonts,
                 audio_track=absolute_audio_track,
+                background_crop_bottom=0.14 if absolute_audio_track is not None else 0.0,
             ),
             self.config.timeout_seconds,
             cwd=absolute_output.parent,
@@ -583,7 +604,20 @@ class RenderStep:
         if dubbing_block is not None:
             # D-059: the dubbed clip speaks Russian TTS, so karaoke over the
             # English words is wrong — plain lines built from the spoken text.
-            subtitles_config = subtitles_config.model_copy(update={"mode": "lines"})
+            # D-069: the source already has baked-in English captions; put a
+            # larger boxed Russian line inside the picture instead of a second
+            # caption on the blurred copy below.
+            subtitles_config = subtitles_config.model_copy(
+                update={
+                    "mode": "lines",
+                    "placement": subtitles_config.dubbed_placement,
+                    "font_size": subtitles_config.dubbed_font_size,
+                    "max_chars_per_line": subtitles_config.dubbed_max_chars_per_line,
+                    "max_words_per_line": subtitles_config.dubbed_max_words_per_line,
+                    "max_lines": subtitles_config.dubbed_max_lines,
+                    "boxed": subtitles_config.dubbed_boxed,
+                }
+            )
             lines = dub_subtitle_lines(dubbing_block, subtitles_config)
             if options is not None and options.text_override:
                 self._logger.warning(

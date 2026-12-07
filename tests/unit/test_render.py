@@ -228,6 +228,18 @@ def test_subtitle_center_y_keeps_block_above_bottom_edge() -> None:
     assert center + half <= 1920 - subs.bottom_margin_px
 
 
+def test_subtitle_center_y_over_video_stays_inside_the_picture() -> None:
+    subs = SubtitlesConfig(placement="over_video")
+    source = SourceInfo(30.0, 2560, 1440)
+
+    center = subtitle_center_y(subs, config(), source)
+
+    top, bottom = contained_bounds(1080, 1920, source.width, source.height)
+    half = round(subs.font_size * 1.2 * subs.max_lines / 2)
+    assert center == bottom - subs.over_video_margin_px - half
+    assert top + half <= center <= bottom - half
+
+
 def test_subtitle_center_y_falls_back_for_vertical_source() -> None:
     assert subtitle_center_y(SubtitlesConfig(), config(), SourceInfo(30.0, 1080, 1920)) is None
     assert (
@@ -320,6 +332,21 @@ def test_render_command_encodes_vertical_video(tmp_path: Path) -> None:
     assert command[command.index("-b:a") + 1] == "192k"
     assert command[command.index("-movflags") + 1] == "+faststart"
     assert command[-1] == str(output)
+
+
+def test_dubbed_render_crops_the_caption_strip_from_the_background(tmp_path: Path) -> None:
+    command = build_render_command(
+        tmp_path / "source.mp4",
+        tmp_path / "render.mp4",
+        config(),
+        fps=30,
+        audio_track=tmp_path / "mixed.wav",
+        background_crop_bottom=0.14,
+    )
+
+    graph = command[command.index("-filter_complex") + 1]
+    assert "[bg]crop=iw:trunc(ih*0.8600/2)*2:0:0[bgcrop]" in graph
+    assert "[bgcrop]scale=1080:1920" in graph
 
 
 def test_shrink_command_reencodes_video_only(tmp_path: Path) -> None:

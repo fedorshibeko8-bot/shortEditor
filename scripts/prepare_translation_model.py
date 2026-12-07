@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
 
 from ctranslate2.converters import TransformersConverter
@@ -37,6 +38,18 @@ def main() -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     converter = TransformersConverter(source)
     converter.convert(str(output), quantization="int8", force=args.force)
+
+    # `TransformersConverter` writes model.bin + vocabulary but not the
+    # SentencePiece models. The single-pair repo (`opus-mt-en-ru`) happens to
+    # ship them next to the weights and the converter copies them; the
+    # multilingual `tc-big` repos do not, and `pipeline.translation` needs both
+    # files to tokenize. Copy them explicitly.
+    for name in ("source.spm", "target.spm"):
+        target = output / name
+        origin = Path(source) / name
+        if not target.is_file() and origin.is_file():
+            shutil.copyfile(origin, target)
+            print(f"copied {name}")
 
     required = ("model.bin", "source.spm", "target.spm", "shared_vocabulary.json")
     missing = [name for name in required if not (output / name).is_file()]

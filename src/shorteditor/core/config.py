@@ -152,9 +152,7 @@ class ParserConfig(BaseModel):
     # Клипы старше окна поиска больше не могут попасть в выдачу, поэтому
     # journal-записи и события можно удалять, не ломая дедупликацию.
     journal_retention_days: int = Field(default=7, ge=1)
-    language_detection: LanguageDetectionConfig = Field(
-        default_factory=LanguageDetectionConfig
-    )
+    language_detection: LanguageDetectionConfig = Field(default_factory=LanguageDetectionConfig)
 
     @model_validator(mode="after")
     def validate_duration_range(self) -> ParserConfig:
@@ -243,10 +241,23 @@ class SubtitlesConfig(BaseModel):
     # `below_video` кладёт субтитры на размытый фон под исходником, `percent`
     # ставит их по `margin_v_percent` (старое поведение и фолбэк для
     # вертикальных исходников, где под видео просто нет места).
-    placement: Literal["below_video", "percent"] = "below_video"
+    placement: Literal["below_video", "percent", "over_video"] = "below_video"
     margin_v_percent: int = 60
     gap_px: int = 40
     bottom_margin_px: int = 80
+    # Dubbed clips have baked-in English captions in the source. Putting the
+    # Russian text on the blurred copy below the video duplicated them; the
+    # defaults below place a larger, boxed line inside the picture instead.
+    dubbed_placement: Literal["over_video", "below_video", "percent"] = "over_video"
+    dubbed_font_size: int = 56
+    dubbed_max_chars_per_line: int = 35
+    dubbed_max_words_per_line: int = 9
+    dubbed_max_lines: int = 3
+    dubbed_boxed: bool = True
+    boxed: bool = False
+    box_color: str = "&H80000000"
+    box_padding_px: int = 12
+    over_video_margin_px: int = 4
     max_chars_per_line: int = 25
     max_words_per_line: int = 6
     max_lines: int = 2
@@ -332,9 +343,10 @@ class DubbingTtsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # Только бесплатные варианты: edge-tts — бесплатный API без ключа,
-    # Silero — локальная MIT-модель. Платных провайдеров в проекте нет.
-    provider: Literal["edge", "silero"] = "edge"
-    fallback_provider: Literal["edge", "silero"] = "silero"
+    # Silero — локальная MIT-модель, Piper — локальные MIT-модели без torch.
+    # Платных провайдеров в проекте нет.
+    provider: Literal["edge", "silero", "piper"] = "edge"
+    fallback_provider: Literal["edge", "silero", "piper"] = "silero"
     voice_male: str = "ru-RU-DmitryNeural"
     voice_female: str = "ru-RU-SvetlanaNeural"
     # Voice IDs are keyed by provider family, not by primary/fallback order:
@@ -344,12 +356,26 @@ class DubbingTtsConfig(BaseModel):
     # aidar/baya IDs belong to v3/v4 and are rejected by v5 at synthesis time.
     fallback_voice_male: str = "ru_dmitriy"
     fallback_voice_female: str = "ru_albina"
+    # Piper voice names are resolved inside `piper_models_dir`; the shipped
+    # Russian `dmitri` and `irina` models are CC0/MIT-friendly, unlike Silero
+    # v5_* RU models (CC BY-NC 4.0).
+    piper_models_dir: str = "data/models/piper"
+    piper_voice_male: str = "ru_RU-dmitri-medium"
+    piper_voice_female: str = "ru_RU-irina-medium"
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
     sample_rate: int = Field(default=48000, ge=8000)
     timeout_seconds: float = Field(default=120, ge=1)
     ffprobe_binary: str = "ffprobe"
     max_atempo: float = Field(default=1.15, ge=1.0, le=2.0)
     min_atempo: float = Field(default=0.85, ge=0.5, le=1.0)
+    # Stretch a segment that is shorter than its slot down to `min_atempo`
+    # (D-069). Off by default: Russian is ~20 % shorter than English, so almost
+    # every segment hit the 0.85 floor and the dub sounded slurred. The slack is
+    # padded with silence instead.
+    stretch_to_slot: bool = False
+    # Speak a long segment clause by clause instead of in one breath. Shorter
+    # utterances keep their own intonation and need less `atempo` squeezing.
+    clause_max_chars: int = Field(default=48, ge=12, le=200)
 
 
 class DubbingVoiceConfig(BaseModel):
@@ -379,9 +405,7 @@ class DubbingConfig(BaseModel):
     source_languages: list[str] = Field(default_factory=lambda: ["en"])
     target_language: str = "ru"
     glossary: dict[str, str] = Field(default_factory=dict)
-    translation: DubbingTranslationConfig = Field(
-        default_factory=DubbingTranslationConfig
-    )
+    translation: DubbingTranslationConfig = Field(default_factory=DubbingTranslationConfig)
     tts: DubbingTtsConfig = Field(default_factory=DubbingTtsConfig)
     voice: DubbingVoiceConfig = Field(default_factory=DubbingVoiceConfig)
     audio: DubbingAudioConfig = Field(default_factory=DubbingAudioConfig)
