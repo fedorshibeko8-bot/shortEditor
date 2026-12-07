@@ -14,7 +14,9 @@ from shorteditor.pipeline.translation import (
     TranslationError,
     TranslationService,
     apply_glossary,
+    ct2_model_path,
     glossary_version,
+    source_pieces,
 )
 
 SEGMENTS = [
@@ -190,3 +192,30 @@ def test_translated_segment_shape() -> None:
         "text": "Привет",
         "source_text": "hello",
     }
+
+
+def test_source_pieces_append_marian_eos() -> None:
+    class FakeSentencePiece:
+        def encode(self, text: str, *, out_type: type) -> list[str]:
+            assert out_type is str
+            return ["▁Hello", "there"]
+
+    # Without </s> CT2 loops: «Ал здрав Ал Ал Ал...» instead of «Привет, это тест.»
+    assert source_pieces(FakeSentencePiece(), "Hello there") == ["▁Hello", "there", "</s>"]
+
+
+def test_ct2_model_path_accepts_a_converted_directory(tmp_path: Path) -> None:
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "model.bin").write_bytes(b"x")
+    (model / "source.spm").write_bytes(b"x")
+
+    assert ct2_model_path(str(model)) == model
+
+
+def test_ct2_model_path_points_to_the_preparation_script(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    monkeypatch.chdir(tmp_path)  # type: ignore[attr-defined]
+    with pytest.raises(TranslationError, match="prepare_translation_model"):
+        ct2_model_path("Helsinki-NLP/opus-mt-en-ru")

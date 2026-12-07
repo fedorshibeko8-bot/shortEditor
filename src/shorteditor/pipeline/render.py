@@ -487,6 +487,10 @@ class FfmpegRenderer:
         # source resolves against the wrong directory.
         absolute_source = Path(source).resolve()
         absolute_output = Path(output).resolve()
+        # Dubbing metadata stores cache paths relative to the bot's working
+        # directory, while ffmpeg runs from the version directory. Resolve the
+        # extra input here as well, or the dub track silently disappears.
+        absolute_audio_track = Path(audio_track).resolve() if audio_track is not None else None
         absolute_output.parent.mkdir(parents=True, exist_ok=True)
         fonts = fonts_dir_argument(self.fonts_dir, absolute_output.parent)
         result = await run_command(
@@ -496,7 +500,7 @@ class FfmpegRenderer:
                 self.config,
                 fps=fps,
                 fonts_dir=fonts,
-                audio_track=audio_track,
+                audio_track=absolute_audio_track,
             ),
             self.config.timeout_seconds,
             cwd=absolute_output.parent,

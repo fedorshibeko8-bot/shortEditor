@@ -384,9 +384,11 @@ class DubStep:
                 candidate = shorten_text(text, max(12, int(len(text) * 0.75)))
                 if candidate == text:
                     break
-                audio, provider, voice = await tts.synthesize(
-                    candidate, gender=decision.gender, voice=voice
-                )
+                # Do not carry `voice` into the retry: if the first attempt fell
+                # back to the other provider, its voice ID is invalid here and
+                # that provider would be rejected too. Each provider resolves
+                # its own canonical voice from config.
+                audio, provider, voice = await tts.synthesize(candidate, gender=decision.gender)
                 path, tempo = await fit_duration(
                     audio.path,
                     slot,

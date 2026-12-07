@@ -800,13 +800,17 @@ async def test_renderer_passes_absolute_paths_when_running_from_version_dir(
     monkeypatch.setattr(render_module, "run_command", fake_run_command)
     renderer = FfmpegRenderer(config())
     source = Path("data") / "downloads" / "clip-1" / SOURCE_FILENAME
+    # Dubbing metadata keeps cache paths relative to the bot's cwd.
+    audio_track = Path("data") / "dubbing" / "clip-1" / "mixed.wav"
     output = tmp_path / "rendered" / "clip-1" / "v1" / RENDER_FILENAME
 
-    await renderer.render(source, output, fps=30)
+    await renderer.render(source, output, fps=30, audio_track=audio_track)
 
     command = captured["command"]
     assert isinstance(command, list)
-    input_argument = Path(command[command.index("-i") + 1])
-    assert input_argument.is_absolute()
+    input_arguments = [Path(command[index + 1]) for index, arg in enumerate(command) if arg == "-i"]
+    assert len(input_arguments) == 2
+    assert all(item.is_absolute() for item in input_arguments)
+    assert input_arguments[1] == audio_track.resolve()
     assert Path(command[-1]).is_absolute()
     assert captured["cwd"] == output.parent.resolve()

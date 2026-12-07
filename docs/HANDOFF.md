@@ -368,3 +368,20 @@ YANDEX_TTS_API_KEY=... .venv312/Scripts/python.exe scripts/tts_spike.py --provid
 
 Тесты: 558 passed (добавлен тест на выбор голоса при silero как основном), Ruff чистый.
 Осталось: S6-08 — спайк произношения на живых фразах, живой EN-клип и прослушивание.
+
+Обновлено: 2026-12-07 · agent (WorkBuddy) · `fix/S6-12-live-dub-run`
+Сделано: живой прогон бота на реальных Twitch-клипах (EN→RU, локальный Silero, без ключей). Запускал `-m shorteditor.bot` с `parser.languages: [en]`, `poll_interval: 60`, дожимал два одобренных клипа и три, что застряли на рендере. Все три дошли до карточки на модерации (ADR D-068). Попутно исправлены два бага,видимых только вживую: относительный `mix_path` ломался из-за смены cwd ffmpeg, а повторный synthesize после фолбэка получал голос чужого провайдера.
+
+| Клип | Длительность | Размер | LUFS | duck | SSIM | Статус |
+|---|---:|---:|---:|---|---:|---|
+| `I will not get sidetracked` (`EncouragingPrettyWasp…`) | 31.6 с | 23.77 МБ | −15.98 | −5.1 дБ (sidechain) | 0.9882 | `sent_for_review` |
+| `Twinning` (`OddIronicGarlicStone…`) | 25.7 с | 6.30 МБ | −16.51 | −5.1 дБ (sidechain) | 0.9883 | `sent_for_review` |
+| `Price of being kind` (`ClumsyAmusedBurrito…`) | 26.15 с | 13.62 МБ | −16.42 | −3.9 дБ (sidechain) | 0.9756 | `sent_for_review` |
+
+Все три: `meta.json` `schema_version: 2`, `render.subtitles_mode: lines`, `dubbing.provider: silero`, `voice: ru_dmitriy`, `duck_mode: sidechain`, `fallback_used: false`, дрейф в бюджете. Рендер вместе с валидацией и отправкой карточки: 100 / 37 / 31 с — укладывается в лимит 15 мин на клип. У клипа `Price of being kind` сработал `dubbing_gender_uncertain` (f0 недоступен, выбран male) — ожидаемое поведение.
+
+Спайк §6.6: Silero 5/5 фраз сгенерированы через `scripts/tts_spike.py --provider silero` в `data/dubbing/spike/` (манифест `manifest_silero.json`): мат 4.51 с, термины 2.28 с, длинная фраза 13.3 с, числа 2.9 с, ник 3.89 с. Скрипт теперь идёт через production `TtsService` с ретраями, а не через один raw-вызов. Edge 5/5 попыток получил close code 1006 — блокировка с этого IP не прошла; звуки edge не сгенерированы, сравнение на слух невозможно.
+
+Тесты: 562 passed, Ruff чистый. Добавлены регрессионные тесты на абсолютный аудио-трек при cwd рендера и на отсутствие чужого голоса при shorten-ретрае.
+
+Осталось по S6-08: прослушивание (разборчивость, мат не смягчён, игра слышна в паузах, английская речь не перекрывает русскую), comparison edge vs Silero после снятия блокировки и замер на целевой машине 2 vCPU / 4 ГБ. Локальный `config.yaml` оставлен с `dubbing.tts.provider: silero` — перед обычным запуском убрать этот блок.
