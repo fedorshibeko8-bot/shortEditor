@@ -96,13 +96,48 @@ def apply_glossary(text: str, glossary: Mapping[str, str] | None) -> str:
     return result
 
 
+MODEL_EOS = "</s>"
+
+
+def ct2_model_path(configured: str) -> Path:
+    """Resolve the configured model to a local CTranslate2 directory.
+
+    `ctranslate2.Translator` does not download Hugging Face repo IDs: the
+    upstream `Helsinki-NLP/opus-mt-en-ru` repo contains PyTorch weights, not
+    `model.bin`. ``scripts/prepare_translation_model.py`` converts it once into
+    ``data/models/<repo-name>-ct2``.
+    """
+    direct = Path(configured)
+    if (direct / "model.bin").is_file() and (direct / "source.spm").is_file():
+        return direct
+    candidate = Path("data/models") / f"{Path(configured).name}-ct2"
+    if (candidate / "model.bin").is_file() and (candidate / "source.spm").is_file():
+        return candidate
+    raise TranslationError(
+        f"CT2 model {configured!r} is not available locally; "
+        "run scripts/prepare_translation_model.py first"
+    )
+
+
+def source_pieces(processor: object, text: str) -> list[str]:
+    """SentencePiece tokens plus the EOS Marian was trained with.
+
+    The previous `tokenizers.Tokenizer` added EOS via its post-processor.
+    SentencePiece does not: without the trailing `</s>` CT2 falls into a
+    repetition loop and emits things like «Ал здрав Ал Ал Ал...».
+    """
+    encoded = processor.encode(text, out_type=str)  # type: ignore[attr-defined]
+    return list(encoded) + [MODEL_EOS]
+
+
 class Ct2TextTranslator:
     """Helsinki-NLP/opus-mt-en-ru in CTranslate2 int8; imported only when used."""
 
     def __init__(self, config: DubbingTranslationConfig) -> None:
         self.config = config
         self._translator: object | None = None
-        self._tokenizer: object | None = None
+        self._source: object | None = None
+        self._target: object | None = None
 
     @property
     def model_name(self) -> str:
@@ -113,26 +148,34 @@ class Ct2TextTranslator:
             return
         try:
             import ctranslate2
-            from tokenizers import Tokenizer
+            import sentencepiece
         except ImportError as exc:  # pragma: no cover - depends on optional extras
             raise TranslationError(
-                "local translation needs ctranslate2 and tokenizers (pip install .[dubbing])"
+                "local translation needs ctranslate2 and sentencepiece (pip install .[dubbing])"
             ) from exc
+        model_dir = ct2_model_path(self.config.model)
         self._translator = ctranslate2.Translator(
-            self.config.model, device="cpu", compute_type=self.config.compute_type
+            str(model_dir), device="cpu", compute_type=self.config.compute_type
         )
-        self._tokenizer = Tokenizer.from_pretrained(self.config.model)
+        self._source = sentencepiece.SentencePieceProcessor(
+            model_file=str(model_dir / "source.spm")
+        )
+        self._target = sentencepiece.SentencePieceProcessor(
+            model_file=str(model_dir / "target.spm")
+        )
 
     def _translate_sync(self, texts: Sequence[str]) -> list[str]:
         self._load()
-        assert self._tokenizer is not None and self._translator is not None
-        tokenized = self._tokenizer.encode_batch(list(texts))
+        assert (
+            self._source is not None and self._target is not None and self._translator is not None
+        )
+        tokenized = [source_pieces(self._source, text) for text in texts]
         results = self._translator.translate_batch(
-            [item.tokens for item in tokenized],
+            tokenized,
             max_batch_size=8,
             beam_size=1,
         )
-        return [self._tokenizer.decode(result.hypotheses[0]) for result in results]
+        return [self._target.decode(result.hypotheses[0]) for result in results]
 
     async def translate_batch(
         self,

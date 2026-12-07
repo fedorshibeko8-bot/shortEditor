@@ -48,6 +48,7 @@ class StubTts:
         self.tmp_path = tmp_path
         self.tmp_path.mkdir(parents=True, exist_ok=True)
         self.calls: list[str] = []
+        self.voices: list[str | None] = []
 
     def detect_gender(self, channel_login: str, audio_paths: list[Path]) -> object:
         class Decision:
@@ -67,6 +68,7 @@ class StubTts:
         voice: str | None = None,
     ) -> tuple[SynthesizedAudio, str, str]:
         self.calls.append(text)
+        self.voices.append(voice)
         path = self.tmp_path / f"tts-{len(self.calls)}.wav"
         path.write_bytes(b"RIFF" + bytes(100))
         return SynthesizedAudio(path, 1.0), "stub", "filipp"
@@ -261,6 +263,68 @@ async def test_dubstep_builds_track_and_moves_to_rendering(tmp_path: Path) -> No
     assert tts.calls == ["ПЕРЕВОД:nice", "ПЕРЕВОД:clutch"]
     dub = await repository.get_dub(clip_id)
     assert dub is not None and dub.version == 1 and dub.status == "done"
+
+
+@pytest.mark.asyncio
+async def test_shortening_does_not_reuse_voice_from_another_provider(tmp_path: Path) -> None:
+    """A retry after fallback must let the next provider pick its own voice."""
+    database_path = tmp_path / "shorteditor.db"
+    await initialize_database(database_path)
+    repository = ClipRepository(database_path)
+    clip_id = "en-fallback"
+    await repository.create_clip(clip_id, language="en", channel_login="streamer")
+    for target in (
+        ClipStatus.SENT_TO_ADMIN,
+        ClipStatus.APPROVED,
+        ClipStatus.DOWNLOADING,
+        ClipStatus.TRANSCRIBING,
+        ClipStatus.DUBBING,
+    ):
+        await repository.transition(clip_id, target)
+    await repository.save_transcript(
+        clip_id,
+        words_to_json([Word(0.0, 1.0, "ну как бы всё хорошо")]),
+    )
+    source = tmp_path / "downloads" / clip_id / "source.mp4"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"source")
+
+    async def runner(args: list[str], timeout: float) -> CommandResult:
+        if args[0] == "ffmpeg":
+            if args[-1] == "-":
+                return CommandResult(returncode=0, stdout="", stderr=LOUDNORM_SAMPLE)
+            output = Path(args[-1])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"RIFF" + bytes(100))
+            return CommandResult(returncode=0, stdout="", stderr="")
+        name = Path(args[-1]).name
+        if name == "source.mp4":
+            duration = "4.0"
+        elif name in {"tts-1.wav", "seg_0001_tempo.wav"}:
+            duration = "2.0"
+        else:
+            duration = "1.0"
+        return CommandResult(returncode=0, stdout=f"{duration}\n", stderr="")
+
+    tts = StubTts(tmp_path / "tts")
+    step = DubStep(
+        repository,
+        StubTranslator(),
+        lambda _: tts,  # type: ignore[arg-type,return-value]
+        config(),
+        cache_root=tmp_path / "cache",
+        downloads_directory=tmp_path / "downloads",
+        audio_directory=tmp_path / "audio",
+        runner=runner,  # type: ignore[arg-type]
+    )
+
+    await step(clip_id)
+
+    assert len(tts.calls) == 2
+    assert tts.calls[0] != tts.calls[1]
+    # The stub returned voice "filipp" on the first call; passing it to the
+    # second provider would get that provider rejected in real life.
+    assert tts.voices == [None, None]
 
 
 class StubTranscriber:
