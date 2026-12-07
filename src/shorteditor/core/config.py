@@ -355,6 +355,9 @@ class DubbingTtsConfig(BaseModel):
     # Silero v5_cis_base_nostress speakers use the ru_<name> prefix; the older
     # aidar/baya IDs belong to v3/v4 and are rejected by v5 at synthesis time.
     fallback_voice_male: str = "ru_dmitriy"
+    # For female speakers a faster v5 voice can be set here: `ru_ekaterina`
+    # takes 6.3 s on a 118-char rant versus 9.9 s for `ru_albina`. The shipped
+    # default stays `ru_albina` so config.example.yaml matches the defaults.
     fallback_voice_female: str = "ru_albina"
     # Piper voice names are resolved inside `piper_models_dir`; the shipped
     # Russian `dmitri` and `irina` models are CC0/MIT-friendly, unlike Silero

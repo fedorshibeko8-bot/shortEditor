@@ -278,10 +278,17 @@ def test_gender_override_and_uncertain_f0(tmp_path: Path) -> None:
     assert detect_gender(cfg, "some_streamer", []).source == "override"
     assert detect_gender(cfg, "some_streamer", []).gender == "female"
 
+    # One audio file is the normal case in DubStep: its voiced frames must be
+    # enough to choose a voice. The old one-median-per-file code always fell
+    # back to male, even for a 220 Hz speaker.
     single = [write_sine(tmp_path / "one.wav", 220)]
     decision = detect_gender(config(), "", single)
-    assert decision.gender == "male"
-    assert decision.uncertain is True
+    assert decision.gender == "female"
+    assert decision.uncertain is False
+    assert decision.f0_hz is not None and decision.f0_hz > 200
+
+    borderline = [write_sine(tmp_path / "borderline.wav", 195)]
+    assert detect_gender(config(), "", borderline).uncertain is True
 
 
 def test_explicit_gender_config_skips_detection() -> None:

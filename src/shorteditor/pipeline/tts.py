@@ -409,18 +409,23 @@ def _frame_f0(frame: Sequence[int], rate: int) -> float | None:
     return rate / best_lag
 
 
-def estimate_f0(path: Path) -> float | None:
-    """Median pitch over voiced frames of one WAV file."""
+def f0_values(path: Path) -> list[float]:
+    """Pitch estimates for every voiced frame of one WAV file."""
     samples, rate = _wav_samples(path)
     if not samples or rate <= 0:
-        return None
+        return []
     frame_size = max(256, int(rate * 0.04))
     hop = max(128, int(rate * 0.02))
-    values = [
+    return [
         value
         for start in range(0, len(samples) - frame_size, hop)
         if (value := _frame_f0(samples[start : start + frame_size], rate)) is not None
     ]
+
+
+def estimate_f0(path: Path) -> float | None:
+    """Median pitch over voiced frames of one WAV file."""
+    values = f0_values(path)
     return statistics.median(values) if values else None
 
 
@@ -429,19 +434,28 @@ def detect_gender(
     channel_login: str,
     audio_paths: Sequence[Path],
 ) -> GenderDecision:
-    """Override → median F0 over several segments → male with a warning."""
+    """Override → median F0 over voiced frames → male with a warning.
+
+    `DubStep` passes one audio file, so collecting one median *per file* could
+    never reach `MIN_VOICED_SEGMENTS` and every clip silently became male — even
+    when the measured pitch was 220 Hz. Aggregate the frame estimates instead;
+    `MIN_VOICED_SEGMENTS` now guards against a file with almost no voiced audio.
+    Confidence is judged by the distance from the threshold, not by the natural
+    intonation spread within a phrase (which is 35–60 Hz even for a clear voice).
+    """
     override = config.voice.overrides.get(channel_login)
     if override:
         return GenderDecision(override, None, False, "override")
     if config.voice.gender_detection in {"male", "female"}:
         return GenderDecision(config.voice.gender_detection, None, False, "config")
 
-    values = [value for path in audio_paths if (value := estimate_f0(path)) is not None]
+    values: list[float] = []
+    for path in audio_paths:
+        values.extend(f0_values(path))
     if len(values) < MIN_VOICED_SEGMENTS:
         return GenderDecision("male", None, True, "f0")
     f0 = statistics.median(values)
-    spread = statistics.median(abs(value - f0) for value in values)
-    uncertain = spread > F0_SPREAD_HZ
+    uncertain = abs(f0 - config.voice.f0_threshold_hz) < F0_SPREAD_HZ
     return GenderDecision(
         "male" if f0 < config.voice.f0_threshold_hz else "female",
         f0,
